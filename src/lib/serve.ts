@@ -28,6 +28,7 @@ import {
 } from "./outbox.js";
 import { StreamHub } from "./stream.js";
 import {
+  addressedNotifyWake,
   deliverMessage,
   federatedByName,
   getTask,
@@ -991,18 +992,6 @@ async function renderMetrics(db: MeshDb, capa?: () => Promise<HostCapa>): Promis
     push("opencode_mesh_sessions_running", "Sessions currently mid-turn", s.sessionsRunning);
   }
   return `${lines.join("\n")}\n`;
-}
-
-/** An addressed notify wakes its single box: `all` and pool ids (`team:*`)
- * are broadcasts, they only wake when the sender flags them. */
-export function addressedNotifyWake(kind: string, to: string | null): boolean {
-  return (
-    kind === "notify" &&
-    typeof to === "string" &&
-    to.length > 0 &&
-    to !== "all" &&
-    !to.startsWith("team:")
-  );
 }
 
 function parseMail(raw: string): MailBody | null {

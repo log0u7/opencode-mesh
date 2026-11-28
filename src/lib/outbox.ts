@@ -3,7 +3,7 @@ import type { MeshDb } from "./db.js";
 import { postRegistrySync, postTaskWire, sendMail } from "./client.js";
 import { pairingProof, type NodeIdentity } from "./identity.js";
 import { findSendablePeer, listPeers, resolvePeerTarget } from "./peers.js";
-import { addressedNotifyWake } from "./serve.js";
+import { addressedNotifyWake } from "./mail.js";
 import {
   deliverMessage,
   replyTask,
@@ -524,7 +524,18 @@ export function handleStreamEvent(
   // prerogative — the stream mirror of the /task-input owner check).
   if (event.type === "task-input" && d.task?.id) {
     const task = getTask(db, d.task.id);
-    if (!task || (task.asker_node ?? null) !== eventPeerNodeId) return null;
+    // The silent-drop warn (0.34.7): an input on an unknown/mismatched/wrong-
+    // state mirror is acked and dropped — the operator sees the reason.
+    if (!task) {
+      console.warn(`[task-input] ${d.task.id.slice(0, 8)}: unknown task — acked and dropped`);
+      return null;
+    }
+    if (task.state !== "input_required")
+      console.warn(
+        `[task-input] ${d.task.id.slice(0, 8)}: the mirror is ${task.state}, not input_required — acked and dropped`,
+      );
+    if (task.state !== "input_required" || (task.asker_node ?? null) !== eventPeerNodeId)
+      return null;
     handleTaskInput(db, {
       type: "task-input",
       task: { id: d.task.id, result: d.task.result ?? "", state: "working" },
@@ -564,6 +575,11 @@ export function handleStreamEvent(
   // task branches already dropped a spoofed sender.
   // The applied origin_id returns: the stream client ACKs it (the
   // refonte2-P1 — the push alone is at-most-once).
+  // The fall-through hardening (0.34.7, the PO audit): a malformed or
+  // unknown event NEVER becomes a DM nor an ack — the whole class of bugs
+  // this file lived through came from this fall-through. Without an ack the
+  // row falls back to the POST path, which validates the payload.
+  if (event.type !== "mail") return null;
   const applied = deliverMessage(db, {
     from: d.from ?? "",
     from_box: d.from_box ?? null,

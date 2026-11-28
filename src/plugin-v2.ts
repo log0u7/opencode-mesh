@@ -19,6 +19,7 @@ import {
   type TaskState,
   unreadBoxCount,
   unreadForBox,
+  addressedNotifyWake,
 } from "./lib/mail.js";
 import {
   findSendablePeer,
@@ -32,7 +33,7 @@ import { nodeSpawn, stopAllWorkers, type SpawnFn } from "./lib/spawn.js";
 import type { WorktreeClient } from "./lib/worktree.js";
 import { v2WorktreeDomainClient } from "./lib/worktree.js";
 import { reconcileWorkers } from "./lib/workers.js";
-import { addressedNotifyWake, startMeshServer } from "./lib/serve.js";
+import { startMeshServer } from "./lib/serve.js";
 import { nodeTlsMaterial } from "./lib/tls.js";
 import { startMemorySyncPusher } from "./lib/memory-sync.js";
 import { createDurableStore } from "./lib/persist.js";
