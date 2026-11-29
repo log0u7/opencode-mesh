@@ -353,8 +353,13 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
   // Token economy (0.16.0): pool broadcasts never wake by default; since
   // 0.17.0 the sender can flag one deliberate broadcast wake:true.
   const wakePools = options.wakePools ?? false;
-  const escalateRole = options.escalateRole ?? ""; // unset = NO escalation
-  const escalateEnabled = escalateRole.length > 0;
+  const escalateRole = options.escalateRole ?? ""; // unset = role resolver only
+  // The enable gate (0.34.9 round 7): the ROLE resolver OR the deprecated
+  // escalateTo override - an operator with ONLY escalateTo set (the exact
+  // case the JSDoc promises) must still escalate (the claim-vs-code #5: the
+  // old gate killed the escalation silently).
+  const escalateEnabled =
+    escalateRole.length > 0 || (options.escalateTo !== undefined && options.escalateTo.length > 0);
   const lastUnread = new Map<string, number>();
   const escalated = new Map<string, number>();
   const revertingWarned = new Set<string>();
@@ -493,16 +498,21 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           if (escalateEnabled) {
             // The deprecated escalateTo override (0.34.9): set = the explicit
             // target name wins (the JSDoc contract - an operator with
-            // escalateTo + escalateRole unset must still escalate).
-            const target =
+            // escalateTo + escalateRole unset must still escalate). The
+            // existence check rides FIRST (the typo'd name = the claim fired
+            // with no alert ever - the PO audit round 7 point a).
+            const override =
               options.escalateTo !== undefined && options.escalateTo.length > 0
-                ? { name: options.escalateTo }
-                : resolveEscalationTarget(options.db, box.name, {
-                    ...(options.escalateRole !== undefined
-                      ? { escalateRole: options.escalateRole }
-                      : {}),
-                    ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
-                  });
+                ? mailboxByName(options.db, options.escalateTo)
+                : null;
+            const target = override
+              ? { name: override.name }
+              : resolveEscalationTarget(options.db, box.name, {
+                  ...(options.escalateRole !== undefined
+                    ? { escalateRole: options.escalateRole }
+                    : {}),
+                  ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+                });
             // The self-guard: target === box = nothing (a starving lead
             // escalates to the orchestrator, never to itself).
             if (target && target.name === box.name) {

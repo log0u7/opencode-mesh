@@ -36,6 +36,11 @@ export type SessionLister = {
   /** A revert staged on this session (the 0.34.8 boot scan): the synthetic
    * prompts will not execute - the wake holds the claim. */
   isReverting(sessionID: string): boolean;
+  /** The seeded sessions (0.34.9): the truth-check watcher iterates them
+   * (a revert staged PRE-restart = the brainforge case). */
+  revertingSessions(): Array<string>;
+  /** When the revert was staged (the watcher reads it for the 6h alert). */
+  revertingSince?(sessionID: string): number | undefined;
   stop(): void;
 };
 
@@ -47,6 +52,7 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   const interval = options.intervalMs ?? DEFAULT_SESSION_LIST_INTERVAL_MS;
   const live = new Set<string>();
   const reverting = new Set<string>();
+  const revertingSince = new Map<string, number>();
   let stopped = false;
 
   const refresh = async (): Promise<void> => {
@@ -61,8 +67,13 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
         // The revert seed (0.34.8): the field present = staged (the boot
         // scan - a revert staged before this process started is invisible
         // to the event stream).
-        if (session.revert !== undefined) reverting.add(session.id);
-        else reverting.delete(session.id);
+        if (session.revert !== undefined) {
+          reverting.add(session.id);
+          revertingSince.set(session.id, Date.now());
+        } else {
+          reverting.delete(session.id);
+          revertingSince.delete(session.id);
+        }
       }
       const next = res.cursor?.next;
       if (typeof next !== "string" || next.length === 0) break;
@@ -85,6 +96,8 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   return {
     has: (sessionID) => live.has(sessionID),
     isReverting: (sessionID) => reverting.has(sessionID),
+    revertingSessions: () => [...reverting],
+    revertingSince: (sessionID) => revertingSince.get(sessionID),
     stop: () => {
       stopped = true;
       clearInterval(timer);

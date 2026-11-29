@@ -240,7 +240,16 @@ export const MeshV2 = Plugin.define({
     const alertRevertPending = new Set<string>(); // once per pause
     if (typeof ctx.session.get === "function") {
       revertWatcher = setInterval(() => {
-        for (const sessionID of executions.revertingSessions()) {
+        // The UNION (0.34.9 round 7, the PO audit point b): the tracker
+        // sessions (the stream events) AND the lister seeds (a revert staged
+        // PRE-restart - the brainforge case: the stream never saw it).
+        // The UNION (0.34.9 round 7, the PO audit point b): the tracker
+        // sessions (the stream events) AND the lister seeds (a revert staged
+        // PRE-restart - the brainforge case: the stream never saw it).
+        for (const sessionID of new Set([
+          ...executions.revertingSessions(),
+          ...liveSessions.revertingSessions(),
+        ])) {
           void ctx.session
             .get({ sessionID })
             .then((info: { revert?: unknown } | null | undefined) => {
@@ -251,7 +260,8 @@ export const MeshV2 = Plugin.define({
                 alertRevertPending.delete(sessionID);
                 return;
               }
-              const since = executions.revertingSince(sessionID);
+              const since =
+                executions.revertingSince(sessionID) ?? liveSessions.revertingSince?.(sessionID);
               const heldMs = since === undefined ? 0 : Date.now() - since;
               if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(sessionID)) {
                 alertRevertPending.add(sessionID);
