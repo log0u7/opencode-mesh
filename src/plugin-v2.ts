@@ -506,6 +506,8 @@ export const MeshV2 = Plugin.define({
       ...(options.debugWake ? { debugWake: true } : {}),
       sessionKnown: (sessionID) => sessionsSeen.has(sessionID) || liveSessions.has(sessionID),
       sessionRunning: (sessionID) => running.has(sessionID),
+      sessionReverting: (sessionID) =>
+        executions.isReverting(sessionID) || liveSessions.isReverting(sessionID),
       escalateTo: options.escalateTo ?? "orq",
       prompt: (sessionID, text, messageID, description, kind) => {
         // The refonte2-C4: the SYNTHETIC delivery when the host supports it

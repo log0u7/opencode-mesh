@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.8] - 2026-11-29
+
+### Fixed
+
+- The wake respects a STAGED revert (the brainforge incident: 43h silent, 23
+  hourly escalations): the tracker observes `session.revert.staged/cleared/
+  committed` (the same bus as session.status), the boot scan seeds the set
+  from `Session.Info.revert` (a revert staged BEFORE this process started is
+  invisible to the event stream), the tick HOLDS the claim (no flash, no
+  prompt, the fatigue untouched, the `wake paused: revert staged` warn), the
+  commit frees it.
+- The escalation single-flight moved IN DB (`deliveries.escalated_at`, the
+  schema bump 29): the flag persists across restarts (the 23 hourly alerts
+  fired because the in-memory flag died at every plugin reload), the alert
+  rides `kind: "fyi"` (NEVER wakes orq - the hourly-turn killer), the drain
+  clears it.
+- The flash inline consume marks the batch DELIVERED (the agent has the
+  content but has NOT read it) - the `read` = the drain ack only. The
+  delivered tier counts in `unreadBoxCount`/`wakeBoxStats`, is visible to
+  the real drain (`deliveryRows`), ackable (`ackInbox`/`ackReply`), and NOT
+  re-claimable (the reminders never re-show shown content).
+
+## [0.34.7] - 2026-11-28
+
+### Fixed
+
+- The stream push spread keeps `payload.task` for task-input: the receiver
+  dispatch gate failed on the primary path (the stream open), the event fell
+  into the mail branch, the ack marked the outbox row SENT and the POST
+  fallback (the only path applying handleTaskInput to the mirror) never ran -
+  the mirror stayed input_required to the 24h cap. The non-mail stream
+  events never become a DM nor an ack (the fall-through hardening). The
+  silent-drop warns (the unknown task, the wrong-state mirror).
+
 ## [0.34.6] - 2026-11-28
 
 ### Fixed

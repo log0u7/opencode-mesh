@@ -81,6 +81,9 @@ export type InboxRow = {
   created_at: number;
   /** Present when the session owns several mailboxes: which box got it. */
   box?: string | null;
+  /** 0.34.8: the content was SHOWN in a flash but never read — the inbox
+   * shows it as one compact "(seen)" line, no body repeat. */
+  seen?: boolean;
 };
 
 // 7 days: read or not, a message older than this is swept at server boot.
@@ -450,12 +453,13 @@ function deliveryRows(db: MeshDb, box: string): InboxRow[] {
       m_body: string;
       m_reply_to: string | null;
       m_created: number;
+      d_status: string;
     }>(
       `SELECT d.id AS delivery_id, m.id AS m_id, m.from_node AS m_from, m.from_box AS m_from_box,
               m.subject AS m_subject, m.body AS m_body, m.reply_to AS m_reply_to,
-              m.created_at AS m_created
+              m.created_at AS m_created, d.status AS d_status
        FROM deliveries d JOIN messages m ON m.id = d.message_id
-       WHERE d.to_box = ? AND d.status = 'unread'
+       WHERE d.to_box = ? AND d.status IN ('unread', 'delivered')
        ORDER BY d.created_at ASC`,
       [box],
     )
@@ -468,6 +472,7 @@ function deliveryRows(db: MeshDb, box: string): InboxRow[] {
       body: row.m_body,
       reply_to: row.m_reply_to,
       created_at: row.m_created,
+      seen: row.d_status === "delivered",
     }));
 }
 
@@ -526,13 +531,19 @@ export function firstReply(db: MeshDb, reply_to: string, session_id: string): In
 export function ackInbox(db: MeshDb, delivery_ids: string[]): void {
   for (const id of delivery_ids) {
     if (id.length === 0) continue;
-    db.conn.run("UPDATE deliveries SET status = 'read' WHERE id = ?", [id]);
+    db.conn.run(
+      "UPDATE deliveries SET status = 'read' WHERE id IN (SELECT id FROM deliveries WHERE id = ? AND status IN ('unread', 'delivered'))",
+      [id],
+    );
   }
 }
 
 export function ackReply(db: MeshDb, row: InboxRow): void {
   if (row.delivery_id.length > 0) {
-    db.conn.run("UPDATE deliveries SET status = 'read' WHERE id = ?", [row.delivery_id]);
+    db.conn.run(
+      "UPDATE deliveries SET status = 'read' WHERE id = ? AND status IN ('unread', 'delivered')",
+      [row.delivery_id],
+    );
   } else {
     db.conn.run("UPDATE messages SET status = 'read' WHERE id = ?", [row.id]);
   }
@@ -691,6 +702,18 @@ export function unreadBoxCount(db: MeshDb, box: string): number {
   return (
     db.conn.get<{ count: number }>(
       "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status = 'unread'",
+      [box],
+    )?.count ?? 0
+  );
+}
+
+/** The flash-consumed deliveries (0.34.8): the content was SHOWN in the
+ * flash but never read - the mesh_inbox shows them as one compact line
+ * each, no body repeat. The drain completes the read. */
+export function seenBoxCount(db: MeshDb, box: string): number {
+  return (
+    db.conn.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status = 'delivered'",
       [box],
     )?.count ?? 0
   );
@@ -997,7 +1020,7 @@ export function claimFlash(
 ): { claimed: number; at: number } {
   const res = db.conn.run(
     `UPDATE deliveries SET flashed_at = ?
-     WHERE to_box = ? AND status = 'unread'
+     WHERE to_box = ? AND status IN ('unread', 'delivered')
        AND (flashed_at IS NULL OR flashed_at <= ?)`,
     [now, box, now - staleAfterMs],
   );
@@ -1099,8 +1122,11 @@ export function claimFlashWithContent(
       // never fits must not be consumed by a reminder either).
       const consume = r.task_id !== null || (fits && r.flashed_at === null);
       const res = db.conn.run(
+        // The inline consume = 'delivered' (0.34.8, the PO audit): the agent
+        // has the content in the flash but has NOT read it — the 'read' = the
+        // drain ack only. The delivered tier = admitted-and-shown.
         `UPDATE deliveries SET flashed_at = ?, flash_count = flash_count + 1${
-          consume ? ", status = 'read'" : ""
+          consume ? ", status = 'delivered'" : ""
         } WHERE id = ? AND status = 'unread'`,
         [now, r.id],
       );
@@ -1128,7 +1154,7 @@ export function markTaskDeliveriesRead(db: MeshDb, boxes: string[], rows: TaskRo
   const boxPlaceholders = boxes.map(() => "?").join(",");
   const res = db.conn.run(
     `UPDATE deliveries SET status = 'read'
-      WHERE status = 'unread' AND to_box IN (${boxPlaceholders})
+      WHERE status IN ('unread', 'delivered') AND to_box IN (${boxPlaceholders})
         AND task_id IN (${placeholders})`,
     [...boxes, ...list],
   );

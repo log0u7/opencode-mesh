@@ -8,7 +8,13 @@
 // complement, never the sole source.
 
 export type SessionListPage = {
-  data: Array<{ id: string; time?: { archived?: number } }>;
+  data: Array<{
+    id: string;
+    time?: { archived?: number };
+    /** opencode 2.4.2: present = a revert is STAGED (the synthetic prompts
+     * are admitted but never executed - the wake holds the claim). */
+    revert?: unknown;
+  }>;
   cursor?: { next?: string | null };
 };
 
@@ -27,6 +33,9 @@ export type SessionListerOptions = {
 export type SessionLister = {
   /** Was this session live on this host at the last successful snapshot? */
   has(sessionID: string): boolean;
+  /** A revert staged on this session (the 0.34.8 boot scan): the synthetic
+   * prompts will not execute - the wake holds the claim. */
+  isReverting(sessionID: string): boolean;
   stop(): void;
 };
 
@@ -37,6 +46,7 @@ const MAX_PAGES = 100;
 export function startSessionLister(options: SessionListerOptions): SessionLister {
   const interval = options.intervalMs ?? DEFAULT_SESSION_LIST_INTERVAL_MS;
   const live = new Set<string>();
+  const reverting = new Set<string>();
   let stopped = false;
 
   const refresh = async (): Promise<void> => {
@@ -46,7 +56,13 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const res = await options.list(cursor === undefined ? {} : { cursor });
       for (const session of res.data) {
-        if (session.time?.archived === undefined) snapshot.add(session.id);
+        if (session.time?.archived !== undefined) continue;
+        snapshot.add(session.id);
+        // The revert seed (0.34.8): the field present = staged (the boot
+        // scan - a revert staged before this process started is invisible
+        // to the event stream).
+        if (session.revert !== undefined) reverting.add(session.id);
+        else reverting.delete(session.id);
       }
       const next = res.cursor?.next;
       if (typeof next !== "string" || next.length === 0) break;
@@ -68,6 +84,7 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   }
   return {
     has: (sessionID) => live.has(sessionID),
+    isReverting: (sessionID) => reverting.has(sessionID),
     stop: () => {
       stopped = true;
       clearInterval(timer);

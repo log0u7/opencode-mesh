@@ -49,12 +49,24 @@ const RUNNING_END = new Set([
 ]);
 
 export function createExecutionTracker(backing = new Set<string>()) {
+  const reverting = new Set<string>();
   return {
     /** Feed every host event; unknown shapes are ignored. */
     observe(event: HostEvent): void {
       const type = typeof event?.type === "string" ? event.type : "";
       const sessionID = event.data?.sessionID ?? event.properties?.sessionID;
       if (typeof sessionID !== "string" || sessionID.length === 0) return;
+      // The revert tracker (0.34.8, the brainforge incident): a staged
+      // revert keeps the synthetic prompts ADMITTED but never EXECUTED - the
+      // wake must hold the claim until the operator commits or clears.
+      if (type === "session.revert.staged") {
+        reverting.add(sessionID);
+        return;
+      }
+      if (type === "session.revert.cleared" || type === "session.revert.committed") {
+        reverting.delete(sessionID);
+        return;
+      }
       const statusType = event.data?.status?.type ?? event.properties?.status?.type;
       const signal =
         type === "session.status" && typeof statusType === "string"
@@ -65,6 +77,16 @@ export function createExecutionTracker(backing = new Set<string>()) {
     },
     isRunning(sessionID: string): boolean {
       return backing.has(sessionID);
+    },
+    /** A revert staged = the synthetic prompts will not execute. */
+    isReverting(sessionID: string): boolean {
+      return reverting.has(sessionID);
+    },
+    /** The boot scan: the Session.Info.revert field (present = staged) seeds
+     * the set - a revert staged BEFORE this process started is invisible to
+     * the event stream. */
+    seedReverting(sessionID: string): void {
+      reverting.add(sessionID);
     },
   };
 }
@@ -92,6 +114,9 @@ export type WakeOptions = {
    * count after the turn acked the mail (false positives). Optional: when
    * absent, every existing session is treated as idle. */
   sessionRunning?: (sessionID: string) => boolean;
+  /** A revert staged on the session (0.34.8): the synthetic prompts will
+   * not execute — hold the claim, warn once, resume at the commit. */
+  sessionReverting?: (sessionID: string) => boolean;
   /** The escalation target mailbox (the box starved through
    * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default "orq". */
   escalateTo?: string;
@@ -206,8 +231,9 @@ export function escalateBox(
   if (box === escalateTo) return;
   if (escalated.has(box)) return;
   // The orchestrator mailbox resolves first: absent at escalation time =
-  // the skip is LOGGED and the flag stays unset (a late-registered orq
-  // learns of this starvation period on the next cycle boundary).
+  // the skip is LOGGED (the deliveries keep their escalated_at - the
+  // atomic claim already marked them; the alert for THIS starvation period
+  // is lost, the trade the PO accepted: 1 lost alert vs 23 duplicated).
   if (!mailboxByName(db, escalateTo)) {
     pluginWarn(
       storeLogDir(db.path),
@@ -219,6 +245,10 @@ export function escalateBox(
   deliverMessage(db, {
     from: "mesh-wake",
     to_box: escalateTo,
+    // kind fyi (0.34.8, the hourly-turn killer): the alert NEVER wakes orq —
+    // 23 hourly turns during the brainforge incident = the escalation
+    // became the starver. The fyi = read at the next drain or flash.
+    kind: "fyi",
     subject: `alert: the box '${box}' never drains (${cycles} mute cycles)`,
     body:
       `The box '${box}' receives wakeable mail but its session never drains ` +
@@ -238,6 +268,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
   const escalateTo = options.escalateTo ?? "orq";
   const lastUnread = new Map<string, number>();
   const escalated = new Map<string, number>();
+  const revertingWarned = new Set<string>();
   // Collapse gate (0.28.0): at most ONE wake prompt in flight per session.
   // The host queue delivers one queued item per idle cycle: a second queued
   // prompt fires later with its count and subject already stale — the
@@ -285,6 +316,13 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
         if (stat === undefined || stat.unread === 0) {
           lastUnread.delete(box.name);
           escalated.delete(box.name);
+          revertingWarned.delete(box.name);
+          // The DB flag re-arms too (0.34.8): a full drain = the starvation
+          // period ended — the next starvation re-alerts.
+          options.db.conn.run(
+            "UPDATE deliveries SET escalated_at = NULL WHERE to_box = ? AND escalated_at IS NOT NULL",
+            [box.name],
+          );
           continue;
         }
         const unread = stat.unread;
@@ -327,6 +365,19 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           // tick only claims NULL rows).
           continue;
         }
+        if (options.sessionReverting?.(box.session_id)) {
+          // A staged revert (0.34.8, the brainforge incident): the synthetic
+          // prompts are ADMITTED but never EXECUTED - hold the claim, the
+          // fatigue stays untouched, the resume = at the commit. The warn
+          // = ONCE per pause (the revertingWarned set - the 100-tick mute
+          // must not write 100 log lines), not per tick.
+          if (!revertingWarned.has(box.name)) {
+            pluginWarn(storeLogDir(options.db.path), `wake paused: revert staged box=${box.name}`);
+            revertingWarned.add(box.name);
+          }
+          continue;
+        }
+        revertingWarned.delete(box.name);
         // The single-flight claim (0.32.0): the flash is DB-arbitrated across
         // every instance and process sharing the store. 0 claimed = someone
         // else announced these rows, nothing fresh, OR the rows are past the
@@ -336,14 +387,25 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
         if (claim.claimed === 0) {
           // The starvation escalation (the 0.33.4): the unread rows are past
           // the flash cap (never drained through 5 flashes) — escalate ONCE
-          // per starvation period (the escalated map, cleared on the drain).
-          const starved = options.db.conn.get<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM deliveries d
-              WHERE d.to_box = ? AND d.status = 'unread' AND d.flash_count >= ?`,
-            [box.name, FATIGUE_MAX_FLASHES + 1],
-          )?.n;
-          if (starved && starved > 0) {
-            escalateBox(options.db, escalateTo, box.name, starved, stat.subject, escalated);
+          // per starvation period. The flag = IN DB (0.34.8): escalated_at on
+          // the deliveries persists across restarts (the brainforge incident
+          // fired 23 hourly alerts - the in-memory map died at every plugin
+          // reload). A delivery escalates ONCE ever: the drain clears it.
+          // The ATOMIC escalation (0.34.8 round 2, the PO audit): the UPDATE
+          // claims the deliveries (the escalated_at set), the alert fires
+          // ONLY if the claim won (changes > 0) - two concurrent instances
+          // can never both alert (the single-flight in SQL).
+          const claimed = options.db.conn.run(
+            `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
+            [now, box.name, FATIGUE_MAX_FLASHES + 1],
+          ).changes;
+          if (claimed > 0) {
+            const starved = options.db.conn.get<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM deliveries d
+                WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
+              [box.name, FATIGUE_MAX_FLASHES + 1],
+            )?.n;
+            escalateBox(options.db, escalateTo, box.name, starved ?? 0, stat.subject, escalated);
           }
           continue;
         }

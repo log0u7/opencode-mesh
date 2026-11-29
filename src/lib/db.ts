@@ -19,7 +19,7 @@ export type MeshDb = {
 // bump: every database already at 26 skipped the whole migrate block at
 // boot, the column never landed, and mesh_reply's input_required pause died
 // on "no such column" — the T7-replay blocker, live on ricinus).
-export const SCHEMA_VERSION = 28;
+export const SCHEMA_VERSION = 29;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS peers (
@@ -285,6 +285,15 @@ function migrate(conn: SqliteConn): void {
   // the asker's reply; the input column is the asker's trace.
   if (!taskColumns.includes("input")) {
     conn.exec("ALTER TABLE tasks ADD COLUMN input TEXT");
+  }
+  // 0.34.8: deliveries.escalated_at — the escalation single-flight IN DB
+  // (the brainforge incident: 23 hourly alerts, the in-memory flag died at
+  // every plugin reload). The drain clears it (the starvation period ended).
+  const deliveryMigColumns = conn
+    .all<{ name: string }>("PRAGMA table_info(deliveries)")
+    .map((row) => row.name);
+  if (!deliveryMigColumns.includes("escalated_at")) {
+    conn.exec("ALTER TABLE deliveries ADD COLUMN escalated_at INTEGER");
   }
   // v25: tasks.target_node + tasks.asker_node (the 0.33.3): the cross-node
   // task routing stops parsing the "node/box" composite — target_node is
