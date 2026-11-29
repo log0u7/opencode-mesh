@@ -1974,16 +1974,24 @@ describe("the escalateTo-only gate (0.34.9 round 8, the claim-vs-code #5)", () =
     registerMailbox(db, { name: "the-target", session_id: "s2", now: 1000 });
     await new Promise((r) => setTimeout(r, 80));
     handle.stop();
-    // The escalation fired to the explicit override (the JSDoc contract).
-    const alert = db.conn.get<{ kind: string }>(
-      "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+    // The escalation fired TO the escalateTo mailbox (the JSDoc contract:
+    // the alert LANDS on it, not on the starved box 'a').
+    const alert = db.conn.get<{ kind: string; to_box: string }>(
+      "SELECT m.kind AS kind, d.to_box AS to_box FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.subject LIKE '%never drains%'",
     );
     expect(alert?.kind).toBe("fyi");
-    expect(prompts.filter((p) => p.sessionID === "the-target").length).toBe(0); // fyi = no wake
+    expect(alert?.to_box).toBe("the-target"); // the alert landed on the override
+    // The escalated_at write rode the override (the atomic claim).
+    const flagged = db.conn.get<{ escalated_at: number | null }>(
+      "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+    );
+    expect(flagged?.escalated_at).not.toBeNull();
+    // The fyi = no wake (the whole prompts list empty).
+    expect(prompts).toHaveLength(0);
     db.close();
   });
 
-  it("(b) typo'd escalateTo + escalateRole unset -> the resolver relay fires, no escalated_at write", async () => {
+  it("(b) typo'd escalateTo + escalateRole unset -> the resolver relay fires (the escalated_at rides the relay)", async () => {
     const { db, prompts, handle } = mk("the-typo");
     // The resolver relay: a "lead" mailbox named "coord" exists, the starved
     // box's primary pool = team:x (the resolver path b).
