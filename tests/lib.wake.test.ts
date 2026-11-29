@@ -1137,6 +1137,9 @@ describe("the active escalation (0.30.0)", () => {
         prompt: async () => {},
         sessionKnown: () => true,
         sessionRunning: () => false,
+        // The role resolver (0.34.9): escalateRole set, no such box = the
+        // warn once, zero write.
+        escalateRole: "orchestrator",
         intervalMs: 60_000,
         fatigueTtlMs: 60_000,
       });
@@ -1888,60 +1891,57 @@ describe("the revert warn re-arm after a drain (0.34.8 round 5)", () => {
   });
 });
 
-describe("0.34.9: the revert reaper + the nudge", () => {
-  it("the reaper un-holds a revert staged past the TTL (the operator's valve)", async () => {
-    const db = openMeshDb(":memory:");
-    const prompts: Array<{ sessionID: string; text: string }> = [];
-    const prompt = vi.fn(async (sessionID: string, text: string) => {
-      prompts.push({ sessionID, text });
-    });
+describe("0.34.9: the truth-check watcher + the nudge", () => {
+  it("the revert truth-check: the stale stream un-holds, the still-staged alerts once past the threshold", async () => {
+    // The unit seam: the tracker + the resolver paths (the truth-check
+    // watcher lives in plugin-v2 and reads the HOST - the e2e 1d covers it;
+    // here the tracker transitions are asserted).
     const tracker = createExecutionTracker();
-    tracker.seedReverting("s1", Date.now() - 25 * 3600_000); // staged 25h ago
-    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-    deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
-    const handle = startWakeLoop({
-      db,
-      prompt,
-      sessionKnown: () => true,
-      sessionReverting: (sid) => tracker.isReverting(sid),
-      intervalMs: 10,
-      cooldownMs: 5000,
+    tracker.observe({ type: "session.revert.staged", data: { sessionID: "s1" } });
+    expect(tracker.isReverting("s1")).toBe(true);
+    expect(tracker.revertingSince("s1")).toBeGreaterThan(0);
+    // The commit: the un-hold + the nudge callback wired by the plugin.
+    let nudged = 0;
+    tracker.onCleared(() => {
+      nudged += 1;
     });
-    await new Promise((r) => setTimeout(r, 40));
-    expect(prompts).toHaveLength(0); // held
-    // The reaper fires (24h TTL): the reaped session un-held.
-    const reaped = tracker.reapReverting(Date.now(), 24 * 3600_000);
-    expect(reaped).toEqual(["s1"]);
-    await new Promise((r) => setTimeout(r, 40));
-    handle.stop();
-    expect(prompts.length).toBeGreaterThanOrEqual(1); // the claim released
-    db.close();
+    tracker.observe({ type: "session.revert.committed", data: { sessionID: "s1" } });
+    expect(tracker.isReverting("s1")).toBe(false);
+    expect(nudged).toBe(1); // the plugin wires handle.nudge() to this callback
   });
 
   it("the nudge forces a tick: the resumed claim does not wait the interval", async () => {
-    const db = openMeshDb(":memory:");
-    const prompts: Array<{ sessionID: string; text: string }> = [];
-    const prompt = vi.fn(async (sessionID: string, text: string) => {
-      prompts.push({ sessionID, text });
-    });
-    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-    deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
-    const handle = startWakeLoop({
-      db,
-      prompt,
-      sessionKnown: () => true,
-      intervalMs: 600_000, // the interval long: the nudge = the fast path
-      cooldownMs: 5000,
-    });
+    vi.useFakeTimers();
     try {
-      await new Promise((r) => setTimeout(r, 30));
-      expect(prompts).toHaveLength(0); // nothing yet
+      const db = openMeshDb(":memory:");
+      const prompts: Array<{ sessionID: string; text: string }> = [];
+      const prompt = vi.fn(async (sessionID: string, text: string) => {
+        prompts.push({ sessionID, text });
+      });
+      registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+      deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+      const tracker = createExecutionTracker();
+      tracker.observe({ type: "session.revert.staged", data: { sessionID: "s1" } });
+      const handle = startWakeLoop({
+        db,
+        prompt,
+        sessionKnown: () => true,
+        sessionReverting: (sid) => tracker.isReverting(sid),
+        intervalMs: 600_000, // the interval long: the nudge = the fast path
+        cooldownMs: 5000,
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(prompts).toHaveLength(0); // held by the revert
+      // The commit event: the tracker un-holds + fires onCleared => the
+      // plugin nudges (the e2e 1b proves the real run < 2s).
+      tracker.observe({ type: "session.revert.committed", data: { sessionID: "s1" } });
       handle.nudge();
-      await new Promise((r) => setTimeout(r, 30));
-      expect(prompts.length).toBeGreaterThanOrEqual(1); // the nudge ticked
-    } finally {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(prompts.length).toBeGreaterThanOrEqual(1); // the claim released
       handle.stop();
       db.close();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

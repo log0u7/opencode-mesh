@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.9] - 2026-11-29
+
+### Fixed
+
+- The starvation escalation moved INSIDE the starvation branch (the round 2
+  blocker: the resolution ran before the flash claim every tick for every
+  box - a plain box got 0 prompts with the escalation enabled). The flash
+  path never depends on the escalation config.
+- The escalation target resolves by ROLE (the PO audit point 5): a) a LOCAL
+  mailbox whose role is `escalateRole` (default "orchestrator", the most
+  recent last_seen), b) else the team lead: a LOCAL mailbox whose role is
+  `leadRole` (default "lead") in the starved box's primary_pool (NULL falls
+  back to any pool), c) else a plugin.log warn ONCE per box, ZERO write. The
+  self-guard at every step: target === box = nothing. The pool match rides
+  `json_each` (the LIKE wildcards `_`/`%` are dead).
+- The disabled mode (escalateRole unset/empty) = NO resolve, NO escalated_at
+  claim, NO warn.
+- The revert watcher truth-check: every 60s the marked sessions are
+  re-verified against the HOST (ctx.session.get(id).revert - the stream can
+  lie), the stale stream entry un-holds, a still-staged session past 6h
+  alerts the operator ONCE as kind fyi (NEVER prompts the BLOCKED session -
+  admitted, never executed, replayed on commit = the token burn). The
+  watcher stops in cleanup() BEFORE db.close().
+- The revert warn fires once per pause and re-arms after a drain (the 2nd
+  revert stagé re-warns).
+
+### Added
+
+- `escalateRole` (default "orchestrator") and `leadRole` (default "lead")
+  options; `escalateTo` DEPRECATED (a warn at load, the resolver replaces
+  it next release).
+- The wake loop re-subscribes with backoff (the stream death ended the
+  tracking forever) and resyncs `running` on every resume (the events lost
+  during the outage are never replayed).
+- The WakeHandle `nudge()`: the revert commit/clear nudges the loop (the
+  resumed claim does not wait the next interval tick).
+
 ## [0.34.8] - 2026-11-29
 
 ### Fixed

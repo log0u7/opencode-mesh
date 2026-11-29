@@ -102,12 +102,8 @@ export function createExecutionTracker(backing = new Set<string>()) {
       reverting.delete(sessionID);
       revertingSince.delete(sessionID);
     },
-    /** The safety valve (0.34.9): a revert staged and never committed =
-     * the gate mute forever. The reaper un-holds the claim. */
-    clearReverting(sessionID: string): void {
-      reverting.delete(sessionID);
-    },
-    /** When the revert was staged (epoch ms): the TTL reaper reads it. */
+    /** When the revert was staged (epoch ms, the truth-check timer reads it
+     * for the operator alert). */
     revertingSince(sessionID: string): number | undefined {
       return revertingSince.get(sessionID);
     },
@@ -117,19 +113,6 @@ export function createExecutionTracker(backing = new Set<string>()) {
     seedReverting(sessionID: string, since?: number): void {
       reverting.add(sessionID);
       revertingSince.set(sessionID, since ?? Date.now());
-    },
-    /** The safety valve reaper (0.34.9): a revert staged past the TTL = the
-     * gate mute forever - un-hold it (the operator's valve, default 24h). */
-    reapReverting(now: number, ttlMs: number): Array<string> {
-      const reaped: Array<string> = [];
-      for (const [sessionID, since] of revertingSince) {
-        if (now - since > ttlMs) {
-          reaped.push(sessionID);
-          reverting.delete(sessionID);
-          revertingSince.delete(sessionID);
-        }
-      }
-      return reaped;
     },
   };
 }
@@ -317,8 +300,8 @@ export function resolveEscalationTarget(
     }
     for (const pool of pools) {
       const lead = db.conn.get<Mailbox>(
-        "SELECT * FROM mailboxes WHERE node_id IS NULL AND role = ? AND name != ? AND pools LIKE ? ORDER BY last_seen DESC LIMIT 1",
-        [leadRole, box, `%"${pool}"%`],
+        "SELECT * FROM mailboxes WHERE node_id IS NULL AND role = ? AND name != ? AND EXISTS (SELECT 1 FROM json_each(mailboxes.pools) WHERE json_each.value = ?) ORDER BY last_seen DESC LIMIT 1",
+        [leadRole, box, pool],
       );
       if (lead) return lead;
     }
@@ -496,28 +479,6 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
         // on the refused path. Disabled (the escalateRole unset) = NO
         // escalation block - the claim runs direct (the mail wakes normally,
         // no starvation alert).
-        let escalateTargetName: string | null = null;
-        if (escalateEnabled) {
-          // The self-guard BY ROLE: a box never escalates to ITSELF.
-          if (escalateRole === (box.role ?? "")) continue;
-          const resolved = resolveEscalationTarget(options.db, box.name, {
-            ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
-            ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
-          });
-          if (!resolved) {
-            // No target (c): the warn ONCE per box (the in-memory set, cleared
-            // on the drain), ZERO DB write - the fs.watch loop cannot spin.
-            if (!escalateWarnedOnce.get(box.name)) {
-              escalateWarnedOnce.set(box.name, true);
-              pluginWarn(
-                storeLogDir(options.db.path),
-                `escalation skipped: no '${options.escalateRole ?? "orchestrator"}' or '${options.leadRole ?? "lead"}' mailbox for the box '${box.name}' — it stays starved silently`,
-              );
-            }
-            continue;
-          }
-          escalateTargetName = resolved.name;
-        }
         // The single-flight claim (0.32.0): the flash is DB-arbitrated across
         // every instance and process sharing the store. 0 claimed = someone
         // else announced these rows, nothing fresh, OR the rows are past the
@@ -525,37 +486,51 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
         // box starves silently unless the escalation speaks).
         const claim = claimFlashWithContent(options.db, box.name, now, base, FLASH_CONTENT_BUDGET);
         if (claim.claimed === 0) {
-          // The starvation escalation (the 0.33.4): the unread rows are past
-          // the flash cap (never drained through 5 flashes) — escalate ONCE
-          // per starvation period. The flag = IN DB (0.34.8): escalated_at on
-          // the deliveries persists across restarts (the brainforge incident
-          // fired 23 hourly alerts - the in-memory map died at every plugin
-          // reload). A delivery escalates ONCE ever: the drain clears it.
-          // The ATOMIC escalation (0.34.8 round 2, the PO audit): the UPDATE
-          // claims the deliveries (the escalated_at set), the alert fires
-          // ONLY if the claim won (changes > 0) - two concurrent instances
-          // can never both alert (the single-flight in SQL). The refusal is
-          // impossible past this point: the guards ran BEFORE the claim.
-          const claimed = options.db.conn.run(
-            `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
-            [now, box.name, FATIGUE_MAX_FLASHES + 1],
-          ).changes;
-          if (claimed > 0) {
-            const starved = options.db.conn.get<{ n: number }>(
-              `SELECT COUNT(*) AS n FROM deliveries d
-                WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
-              [box.name, FATIGUE_MAX_FLASHES + 1],
-            )?.n;
-            escalateBox(
-              options.db,
-              // The resolved target: the role resolver when enabled, the
-              // deprecated escalateTo override otherwise.
-              escalateTargetName ?? options.escalateTo ?? "",
-              box.name,
-              starved ?? 0,
-              stat.subject,
-              escalated,
-            );
+          // The starvation escalation (0.34.9 round 3, the PO audit): INSIDE
+          // the starvation branch ONLY - the flash path never depends on the
+          // escalation config (the round 2 blocker: the resolution ran every
+          // tick for every box and starved the plain boxes - a plain box got
+          // 0 prompts instead of 1).
+          // The disabled mode (escalateRole "" = unset): NO resolve, NO
+          // escalated_at claim, NO warn - the claim does nothing here.
+          if (escalateEnabled) {
+            const target = resolveEscalationTarget(options.db, box.name, {
+              ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
+              ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+            });
+            // The self-guard: target === box = nothing (a starving lead
+            // escalates to the orchestrator, never to itself).
+            if (target && target.name === box.name) {
+              continue;
+            }
+            // The NO-target case (c) AND the self-guard case: the warn rides
+            // (once per box), then the claim does nothing - the fs.watch loop
+            // cannot spin (the hot loop died here).
+            if (!target || target.name === box.name) {
+              if (!escalateWarnedOnce.get(box.name)) {
+                escalateWarnedOnce.set(box.name, true);
+                pluginWarn(
+                  storeLogDir(options.db.path),
+                  `escalation skipped: no '${options.escalateRole ?? "orchestrator"}' or '${options.leadRole ?? "lead"}' mailbox for the box '${box.name}' — it stays starved silently`,
+                );
+              }
+              continue;
+            }
+            // The ATOMIC claim: the UPDATE sets escalated_at, the alert fires
+            // ONLY if the claim won (changes > 0) - two concurrent instances
+            // can never both alert (the single-flight in SQL).
+            const claimed = options.db.conn.run(
+              `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
+              [now, box.name, FATIGUE_MAX_FLASHES + 1],
+            ).changes;
+            if (claimed > 0) {
+              const starved = options.db.conn.get<{ n: number }>(
+                `SELECT COUNT(*) AS n FROM deliveries d
+                  WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
+                [box.name, FATIGUE_MAX_FLASHES + 1],
+              )?.n;
+              escalateBox(options.db, target.name, box.name, starved ?? 0, stat.subject, escalated);
+            }
           }
           continue;
         }

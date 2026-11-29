@@ -230,6 +230,12 @@ export const MeshV2 = Plugin.define({
     const revertAlertThresholdMs = 6 * 3600_000;
     const escalateTo = options.escalateTo;
     const escalateConfigured = typeof escalateTo === "string" && escalateTo.length > 0;
+    if (escalateConfigured) {
+      pluginWarn(
+        storeLogDir(db.path),
+        "options.escalateTo is DEPRECATED (0.34.9): the escalation resolves by ROLE (escalateRole/leadRole) - the override is removed in the next release",
+      );
+    }
     let revertWatcher: ReturnType<typeof setInterval> | undefined;
     const alertRevertPending = new Set<string>(); // once per pause
     if (typeof ctx.session.get === "function") {
@@ -598,7 +604,11 @@ export const MeshV2 = Plugin.define({
       sessionRunning: (sessionID) => running.has(sessionID),
       sessionReverting: (sessionID) =>
         executions.isReverting(sessionID) || liveSessions.isReverting(sessionID),
-      escalateTo: options.escalateTo ?? "orq",
+      // The role resolver (0.34.9): both roles reach the wake loop - the
+      // deprecated escalateTo override rides too (the warn at load).
+      ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
+      ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+      ...(options.escalateTo !== undefined ? { escalateTo: options.escalateTo } : {}),
       prompt: (sessionID, text, messageID, description, kind) => {
         // The refonte2-C4: the SYNTHETIC delivery when the host supports it
         // (opencode >= 2.4: a synthetic message, not a user one; the
@@ -785,6 +795,9 @@ export const MeshV2 = Plugin.define({
       stopAllWorkers(db);
       advertiseHandle?.close();
       browseHandle?.close();
+      // The revert truth-check timer: stopped BEFORE db.close() (a late tick
+      // would call deliverMessage on a closed DB).
+      if (revertWatcher) clearInterval(revertWatcher);
       rpc.dispose();
       await guidance?.dispose();
       await Promise.all([
