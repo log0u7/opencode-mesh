@@ -1521,17 +1521,6 @@ describe("the revert gate (0.34.8, the brainforge incident)", () => {
     expect(flashed.some((n) => n > 0)).toBe(true); // the claim released
     db.close();
   });
-
-  it("the tracker observes the revert events like the execution ones", () => {
-    const backing = new Set<string>();
-    const tracker = createExecutionTracker(backing);
-    tracker.observe({ type: "session.revert.staged", data: { sessionID: "s9" } });
-    expect(tracker.isReverting("s9")).toBe(true);
-    tracker.observe({ type: "session.revert.cleared", data: { sessionID: "s9" } });
-    expect(tracker.isReverting("s9")).toBe(false);
-    tracker.observe({ type: "session.revert.committed", data: { sessionID: "s9" } });
-    expect(tracker.isReverting("s9")).toBe(false);
-  });
 });
 
 describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-fired", () => {
@@ -1891,61 +1880,6 @@ describe("the revert warn re-arm after a drain (0.34.8 round 5)", () => {
   });
 });
 
-describe("0.34.9: the truth-check watcher + the nudge", () => {
-  it("the revert truth-check: the stale stream un-holds, the still-staged alerts once past the threshold", async () => {
-    // The unit seam: the tracker + the resolver paths (the truth-check
-    // watcher lives in plugin-v2 and reads the HOST - the e2e 1d covers it;
-    // here the tracker transitions are asserted).
-    const tracker = createExecutionTracker();
-    tracker.observe({ type: "session.revert.staged", data: { sessionID: "s1" } });
-    expect(tracker.isReverting("s1")).toBe(true);
-    expect(tracker.revertingSince("s1")).toBeGreaterThan(0);
-    // The commit: the un-hold + the nudge callback wired by the plugin.
-    let nudged = 0;
-    tracker.onCleared(() => {
-      nudged += 1;
-    });
-    tracker.observe({ type: "session.revert.committed", data: { sessionID: "s1" } });
-    expect(tracker.isReverting("s1")).toBe(false);
-    expect(nudged).toBe(1); // the plugin wires handle.nudge() to this callback
-  });
-
-  it("the nudge forces a tick: the resumed claim does not wait the interval", async () => {
-    vi.useFakeTimers();
-    try {
-      const db = openMeshDb(":memory:");
-      const prompts: Array<{ sessionID: string; text: string }> = [];
-      const prompt = vi.fn(async (sessionID: string, text: string) => {
-        prompts.push({ sessionID, text });
-      });
-      registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-      deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
-      const tracker = createExecutionTracker();
-      tracker.observe({ type: "session.revert.staged", data: { sessionID: "s1" } });
-      const handle = startWakeLoop({
-        db,
-        prompt,
-        sessionKnown: () => true,
-        sessionReverting: (sid) => tracker.isReverting(sid),
-        intervalMs: 600_000, // the interval long: the nudge = the fast path
-        cooldownMs: 5000,
-      });
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(prompts).toHaveLength(0); // held by the revert
-      // The commit event: the tracker un-holds + fires onCleared => the
-      // plugin nudges (the e2e 1b proves the real run < 2s).
-      tracker.observe({ type: "session.revert.committed", data: { sessionID: "s1" } });
-      handle.nudge();
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(prompts.length).toBeGreaterThanOrEqual(1); // the claim released
-      handle.stop();
-      db.close();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-});
-
 describe("the escalateTo-only gate (0.34.9 round 8, the claim-vs-code #5)", () => {
   const mk = (escalateTo?: string) => {
     const db = openMeshDb(":memory:");
@@ -2031,11 +1965,7 @@ describe("the truth-check watcher seam (0.34.9 round 8, the belt-and-braces)", (
     // The lister seed (the pre-restart revert): a stub lister isReverting =
     // true for s1 WITHOUT any tracker entry.
     const fakeLister = {
-      has: () => true,
       isReverting: (sid: string) => sid === "s1",
-      revertingSessions: () => ["s1"],
-      revertingSince: (sid: string) => (sid === "s1" ? Date.now() - 7 * 3600_000 : undefined),
-      stop: () => {},
     };
     const handle = startWakeLoop({
       db,
@@ -2045,7 +1975,6 @@ describe("the truth-check watcher seam (0.34.9 round 8, the belt-and-braces)", (
       intervalMs: 10,
       cooldownMs: 5000,
     });
-    void fakeLister;
     await new Promise((r) => setTimeout(r, 60));
     handle.stop();
     expect(prompts).toHaveLength(0); // held by the lister seed (the brainforge case)
@@ -2053,41 +1982,7 @@ describe("the truth-check watcher seam (0.34.9 round 8, the belt-and-braces)", (
   });
 });
 
-describe("0.34.9 round 10: the pre-boot revert age survives the refreshes + the escalation default ON", () => {
-  it("the refresh does NOT re-stamp revertingSince: the pre-boot revert age survives 3 refreshes", async () => {
-    vi.useFakeTimers();
-    try {
-      const { startSessionLister } = await import("../src/lib/sessions.js");
-      let refreshes = 0;
-      const fakeLister = {
-        list: async () => {
-          refreshes += 1;
-          return {
-            data: [{ id: "s-stale", revert: { to: 3 } }], // a staged revert, PRE-boot
-          };
-        },
-        onError: () => {},
-      };
-      const lister = startSessionLister({
-        ...(fakeLister as unknown as Parameters<typeof startSessionLister>[0]),
-        intervalMs: 10_000,
-      });
-      await vi.advanceTimersByTimeAsync(10);
-      const age1 = lister.revertingSince?.("s-stale");
-      expect(age1).toBeDefined();
-      expect(refreshes).toBe(1);
-      await vi.advanceTimersByTimeAsync(10_000);
-      await vi.advanceTimersByTimeAsync(10_000);
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(refreshes).toBeGreaterThanOrEqual(3);
-      // RED on the round-9 code: the re-stamp reset the age on every refresh.
-      const age4 = lister.revertingSince?.("s-stale");
-      expect(age4).toBe(age1); // the age SURVIVED (the brainforge case)
-      lister.stop();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+describe("0.34.9 round 10: the escalation default ON (the spec, the brief fix 2)", () => {
   // The spec harness (0.34.9 round 10, the brief fix 2): NO escalateRole
   // option in ANY test - unset = the DEFAULT "orchestrator". Fixtures follow
   // the brief: "coord" (role "orchestrator"), "tl" (role "lead"). The starved
@@ -2228,6 +2123,127 @@ describe("0.34.9 round 10: the pre-boot revert age survives the refreshes + the 
       vi.useRealTimers();
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the revert gate = the host's Session.revert via the lister (0.34.9 round 11, KISS)", () => {
+  // The fake lister: ONE mutable flag, the predicate the wake consumes.
+  const fakeListerGate = () => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), "wake-gate-"));
+    const db = openMeshDb(join(dir, "mesh.db"));
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    let staged = true;
+    const fakeLister = { isReverting: (sid: string) => staged && sid === "s1" };
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, {
+      from: "n",
+      to_box: "a",
+      subject: "the mail",
+      body: "b",
+      created_at: 1000,
+    });
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      sessionReverting: (sid) => fakeLister.isReverting(sid),
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    return { dir, db, prompts, handle, setStaged: (v: boolean) => (staged = v) };
+  };
+
+  it("(1) lister reports revert -> the wake holds: 0 prompts, flash_count 0, no escalated_at, exactly 1 wake-paused log line", async () => {
+    const { dir, db, prompts, handle } = fakeListerGate();
+    const warns: string[] = [];
+    const pluginLog = await import("../src/lib/plugin-log.js");
+    const spy = vi.spyOn(pluginLog, "pluginWarn").mockImplementation((logDir, msg) => {
+      void logDir;
+      warns.push(msg);
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(50); // ~5 ticks
+      expect(prompts).toHaveLength(0); // held
+      const flashed = db.conn
+        .all<{ flash_count: number }>("SELECT flash_count FROM deliveries WHERE to_box = 'a'")
+        .map((r) => r.flash_count);
+      expect(flashed.every((n) => n === 0)).toBe(true); // the fatigue untouched
+      const flagged = db.conn.get<{ escalated_at: number | null }>(
+        "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+      );
+      expect(flagged?.escalated_at).toBeNull(); // no escalation write
+      const gateLines = warns.filter((w) => w.includes("wake paused: revert staged"));
+      expect(gateLines).toHaveLength(1); // ONCE per pause, not per tick
+    } finally {
+      spy.mockRestore();
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(2) lister reports the revert gone -> the next interval tick flashes exactly once", async () => {
+    const { dir, db, prompts, handle, setStaged } = fakeListerGate();
+    try {
+      await vi.advanceTimersByTimeAsync(30); // held: 3 ticks
+      expect(prompts).toHaveLength(0);
+      setStaged(false); // the commit/clear: the lister self-heals within 10s
+      await vi.advanceTimersByTimeAsync(10);
+      handle.stop();
+      expect(prompts).toHaveLength(1); // exactly ONE flash
+      expect(prompts[0]?.sessionID).toBe("s1");
+      const flashed = db.conn
+        .all<{ flash_count: number }>("SELECT flash_count FROM deliveries WHERE to_box = 'a'")
+        .map((r) => r.flash_count);
+      expect(flashed.some((n) => n > 0)).toBe(true); // the claim released
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(3) pre-boot revert: the lister reports it on its FIRST refresh -> held from the first tick", async () => {
+    vi.useFakeTimers();
+    try {
+      // A REAL lister: the session list already carries the revert (a revert
+      // staged BEFORE this process started - the brainforge case).
+      const { startSessionLister } = await import("../src/lib/sessions.js");
+      const lister = startSessionLister({
+        list: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
+        intervalMs: 10_000,
+      });
+      const db = openMeshDb(":memory:");
+      const prompts: Array<{ sessionID: string; text: string }> = [];
+      const prompt = vi.fn(async (sessionID: string, text: string) => {
+        prompts.push({ sessionID, text });
+      });
+      registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+      deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+      const handle = startWakeLoop({
+        db,
+        prompt,
+        sessionKnown: () => true,
+        sessionReverting: (sid) => lister.isReverting(sid),
+        intervalMs: 10,
+        cooldownMs: 5000,
+      });
+      await vi.advanceTimersByTimeAsync(10); // the boot refresh + the FIRST wake tick
+      expect(prompts).toHaveLength(0); // held FROM THE FIRST TICK
+      await vi.advanceTimersByTimeAsync(50);
+      expect(prompts).toHaveLength(0);
+      handle.stop();
+      lister.stop();
+      db.close();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

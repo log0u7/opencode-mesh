@@ -620,169 +620,16 @@ describe("the /mesh board and inbox RPC bridges (0.34.0)", () => {
   });
 });
 
-describe("the revert watcher 6h alert (0.34.9 round 10, the brief fix 3)", () => {
-  it("resolves the target by ROLE and delivers exactly ONE fyi - never a prompt", async () => {
-    vi.useFakeTimers();
-    // The staged flag: the host's list AND the truth-check read the SAME
-    // truth (a commit/clear = the revert leaves the host list too).
-    let staged = true;
-    const dir = tmpDataDir();
-    const { ctx } = fakeCtx(dir, {
-      // The clear = the session STILL LISTED without the revert field (the
-      // real host shape): the lister's else branch purges the seed stamp.
-      sessionList: async () => ({
-        data: staged ? [{ id: "s1", revert: { to: 3 } }] : [{ id: "s1" }],
-      }),
-    });
-    ctx.session.get = (async (input: { sessionID: string }) =>
-      staged
-        ? { sessionID: input.sessionID, revert: { to: 3 } }
-        : { sessionID: input.sessionID }) as unknown as typeof ctx.session.get;
-    const cleanup = await pluginModule.setup(ctx);
-    // The fleet: NO orchestrator box - "a" (the reverting session's box,
-    // primary pool team:x) resolves to "tl", the lead of team:x. Zero config.
-    const peer = openMeshDb(`${dir}/mesh.db`);
-    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
-    peer.conn.run(
-      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
-    );
-    try {
-      // A revert staged 7h ago (fake timers): the watcher ticks every 60s,
-      // the alert fires at the first tick past the 6h threshold.
-      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
-      const alertRows = peer.conn.all<{ to_box: string; kind: string }>(
-        "SELECT d.to_box AS to_box, m.kind AS kind FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.subject LIKE 'alert: revert staged%'",
-      );
-      expect(alertRows).toHaveLength(1);
-      expect(alertRows[0]?.to_box).toBe("tl");
-      expect(alertRows[0]?.kind).toBe("fyi");
-      // NEVER a prompt into the reverting session (the token burn rule).
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(
-        peer.conn.all<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
-        )[0]?.n,
-      ).toBe(1);
-
-      // The revert CLEARS (the commit): un-hold, the once-per-pause resets.
-      staged = false;
-      await vi.advanceTimersByTimeAsync(120_000);
-      // A NEW revert staged (re-stage < 6h): the seed re-stamps, no alert.
-      staged = true;
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(
-        peer.conn.all<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
-        )[0]?.n,
-      ).toBe(1);
-      // The re-staged revert PAST 6h: the second ONE alert (the once-per-pause
-      // reset on the clear opened a new period; the fresh seed stamp puts the
-      // re-send > 6h past the first alert, so the dedupe window is closed).
-      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
-      expect(
-        peer.conn.all<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
-        )[0]?.n,
-      ).toBe(2);
-    } finally {
-      await cleanup?.();
-      vi.useRealTimers();
-      peer.close();
-    }
-  });
-});
-
-describe("the escalateRole '' full silence (0.34.9 round 10, the asymmetry)", () => {
-  it("an explicit '' disables the revert watcher too: no fyi, no log line", async () => {
-    vi.useFakeTimers();
-    const dir = tmpDataDir();
-    const { ctx } = fakeCtx(dir, {
-      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
-      options: { escalateRole: "" },
-    });
-    ctx.session.get = (async (input: { sessionID: string }) => ({
-      sessionID: input.sessionID,
-      revert: { to: 3 },
-    })) as unknown as typeof ctx.session.get;
-    const cleanup = await pluginModule.setup(ctx);
-    const peer = openMeshDb(`${dir}/mesh.db`);
-    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
-    peer.conn.run(
-      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
-    );
-    try {
-      // The revert held 7h: the starvation escalation AND the watcher are
-      // BOTH silent (the ONLY disable - the spec).
-      await vi.advanceTimersByTimeAsync(7 * 3600_000);
-      expect(
-        peer.conn.all<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
-        )[0]?.n,
-      ).toBe(0);
-      const log = existsSync(join(dir, "plugin.log"))
-        ? readFileSync(join(dir, "plugin.log"), "utf8")
-        : "";
-      expect(log).not.toContain("revert staged");
-    } finally {
-      await cleanup?.();
-      vi.useRealTimers();
-      peer.close();
-    }
-  });
-});
-
-describe("the alert budget prune + the stream-lie edge (0.34.9 round 10ter)", () => {
-  it("(a) a pause staged > 24h re-alerts once per 24h (the prune re-opens the budget)", async () => {
-    vi.useFakeTimers();
-    const dir = tmpDataDir();
-    const { ctx } = fakeCtx(dir, {
-      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
-    });
-    ctx.session.get = (async (input: { sessionID: string }) => ({
-      sessionID: input.sessionID,
-      revert: { to: 3 },
-    })) as unknown as typeof ctx.session.get;
-    const cleanup = await pluginModule.setup(ctx);
-    const peer = openMeshDb(`${dir}/mesh.db`);
-    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
-    peer.conn.run(
-      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
-    );
-    const count = () =>
-      peer.conn.all<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
-      )[0]?.n;
-    try {
-      // The alert at 6h (the period opens; the budget ts = the alert time).
-      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
-      expect(count()).toBe(1);
-      // The pause HOLDS: the cadence = 24h after the LAST alert, not the
-      // staging - no re-alert at 23h nor 25h.
-      await vi.advanceTimersByTimeAsync(17 * 3600_000);
-      expect(count()).toBe(1);
-      await vi.advanceTimersByTimeAsync(2 * 3600_000);
-      expect(count()).toBe(1);
-      // Past 24h since the alert (~30h): the prune, the next tick re-alerts
-      // (the operator reminder for the still-staged pause).
-      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
-      expect(count()).toBe(2);
-    } finally {
-      await cleanup?.();
-      vi.useRealTimers();
-      peer.close();
-    }
-  }, 30_000);
-
-  it("(b) a FAUX clear event (the stream lies, the host still staged) = exactly ONE alert total", async () => {
+describe("the revert event is no longer a source (0.34.9 round 11, KISS)", () => {
+  it("a session.revert.staged EVENT alone (the lister says no revert) changes nothing: the wake flashes", async () => {
     vi.useFakeTimers();
     const eventQueue: Array<Record<string, unknown>> = [];
     let wake: (() => void) | null = null;
     const dir = tmpDataDir();
     const { ctx } = fakeCtx(dir, {
-      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
+      // The lister: the session listed PLAIN (no revert field) - the ONLY
+      // source (the host's Session.revert via the lister).
+      sessionList: async () => ({ data: [{ id: "s1" }] }),
     });
     (ctx as { event: unknown }).event = {
       subscribe: () =>
@@ -802,39 +649,34 @@ describe("the alert budget prune + the stream-lie edge (0.34.9 round 10ter)", ()
       wake?.();
       wake = null;
     };
-    ctx.session.get = (async (input: { sessionID: string }) => ({
-      sessionID: input.sessionID,
-      revert: { to: 3 },
-    })) as unknown as typeof ctx.session.get;
     const cleanup = await pluginModule.setup(ctx);
     const peer = openMeshDb(`${dir}/mesh.db`);
     registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
-    peer.conn.run(
-      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
-    );
     const count = () =>
       peer.conn.all<{ n: number }>(
         "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
       )[0]?.n;
     try {
-      // The seed stamp (boot) rides first; the EVENT stamps a few seconds
-      // later (a different since -> a different budget key).
-      await vi.advanceTimersByTimeAsync(5_000);
+      // The EVENT alone, consumed BEFORE any mail: the tracker no longer
+      // consumes it - the wake flashes normally (no hold, no fyi, no
+      // watcher). The advance stays < 60s: the be26635 watcher would un-hold
+      // at its first truth-check tick - the RED window is the hold itself.
       pushEvent({ type: "session.revert.staged", data: { sessionID: "s1" } });
-      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
-      expect(count()).toBe(1);
-      // The stream LIES: a cleared event while the host still holds the
-      // revert. The tracker drops the event stamp; the watcher falls back to
-      // the seed stamp -> a NEW key -> an alert attempt SECONDS after the
-      // first -> the re-send dedupe (identical bytes, < 2 min, unread)
-      // collapses it. ONE alert total.
-      pushEvent({ type: "session.revert.cleared", data: { sessionID: "s1" } });
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(count()).toBe(1);
-      // And it stays ONE: the collapsed attempt marked the (new) budget.
-      await vi.advanceTimersByTimeAsync(120_000);
-      expect(count()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000); // the event consumed
+      deliverMessage(peer, {
+        from: "n",
+        to_box: "a",
+        subject: "the mail",
+        body: "b",
+        created_at: 1000,
+      });
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM deliveries WHERE to_box = 'a' AND flash_count > 0",
+        )[0]?.n,
+      ).toBeGreaterThan(0); // the flash fired: the event changed nothing
+      expect(count()).toBe(0); // no watcher fyi (the watcher is gone)
     } finally {
       await cleanup?.();
       vi.useRealTimers();

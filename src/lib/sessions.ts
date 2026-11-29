@@ -34,13 +34,9 @@ export type SessionLister = {
   /** Was this session live on this host at the last successful snapshot? */
   has(sessionID: string): boolean;
   /** A revert staged on this session (the 0.34.8 boot scan): the synthetic
-   * prompts will not execute - the wake holds the claim. */
+   * prompts will not execute - the wake holds the claim. SINGLE source of the
+   * revert state (0.34.9 round 11): the host's Session.revert field. */
   isReverting(sessionID: string): boolean;
-  /** The seeded sessions (0.34.9): the truth-check watcher iterates them
-   * (a revert staged PRE-restart = the brainforge case). */
-  revertingSessions(): Array<string>;
-  /** When the revert was staged (the watcher reads it for the 6h alert). */
-  revertingSince?(sessionID: string): number | undefined;
   stop(): void;
 };
 
@@ -52,7 +48,6 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   const interval = options.intervalMs ?? DEFAULT_SESSION_LIST_INTERVAL_MS;
   const live = new Set<string>();
   const reverting = new Set<string>();
-  const revertingSince = new Map<string, number>();
   let stopped = false;
 
   const refresh = async (): Promise<void> => {
@@ -67,19 +62,8 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
         // The revert seed (0.34.8): the field present = staged (the boot
         // scan - a revert staged before this process started is invisible
         // to the event stream).
-        if (session.revert !== undefined) {
-          reverting.add(session.id);
-          // The seed ONLY when absent (0.34.9 round 10): the refresh runs
-          // every 10s - re-stamping would reset the age of a pre-boot revert
-          // to 0 on EVERY refresh and the 6h operator alert would never fire
-          // (the brainforge case: staged 43h, the age never exceeded 10s).
-          if (!revertingSince.has(session.id)) {
-            revertingSince.set(session.id, Date.now());
-          }
-        } else {
-          reverting.delete(session.id);
-          revertingSince.delete(session.id);
-        }
+        if (session.revert !== undefined) reverting.add(session.id);
+        else reverting.delete(session.id);
       }
       const next = res.cursor?.next;
       if (typeof next !== "string" || next.length === 0) break;
@@ -102,8 +86,6 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   return {
     has: (sessionID) => live.has(sessionID),
     isReverting: (sessionID) => reverting.has(sessionID),
-    revertingSessions: () => [...reverting],
-    revertingSince: (sessionID) => revertingSince.get(sessionID),
     stop: () => {
       stopped = true;
       clearInterval(timer);

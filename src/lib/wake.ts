@@ -50,29 +50,15 @@ const RUNNING_END = new Set([
 ]);
 
 export function createExecutionTracker(backing = new Set<string>()) {
-  const reverting = new Set<string>();
-  const revertingSince = new Map<string, number>();
-  const revertCleared: Array<(sessionID: string) => void> = [];
   return {
-    /** Feed every host event; unknown shapes are ignored. */
+    /** Feed every host event; unknown shapes are ignored. The tracker runs
+     * ONE responsibility (0.34.9 round 11, KISS): the busy/idle running set.
+     * The revert state lives in the session lister (the host's Session.revert
+     * field) - the event-based revert tracking was removed (YAGNI). */
     observe(event: HostEvent): void {
       const type = typeof event?.type === "string" ? event.type : "";
       const sessionID = event.data?.sessionID ?? event.properties?.sessionID;
       if (typeof sessionID !== "string" || sessionID.length === 0) return;
-      // The revert tracker (0.34.8, the brainforge incident): a staged
-      // revert keeps the synthetic prompts ADMITTED but never EXECUTED - the
-      // wake must hold the claim until the operator commits or clears.
-      if (type === "session.revert.staged") {
-        reverting.add(sessionID);
-        revertingSince.set(sessionID, Date.now());
-        return;
-      }
-      if (type === "session.revert.cleared" || type === "session.revert.committed") {
-        reverting.delete(sessionID);
-        revertingSince.delete(sessionID);
-        for (const cb of revertCleared) cb(sessionID);
-        return;
-      }
       const statusType = event.data?.status?.type ?? event.properties?.status?.type;
       const signal =
         type === "session.status" && typeof statusType === "string"
@@ -83,36 +69,6 @@ export function createExecutionTracker(backing = new Set<string>()) {
     },
     isRunning(sessionID: string): boolean {
       return backing.has(sessionID);
-    },
-    /** A revert staged = the synthetic prompts will not execute. */
-    isReverting(sessionID: string): boolean {
-      return reverting.has(sessionID);
-    },
-    /** The transition callbacks (0.34.8: the plugin wires the nudge on the
-     * resume - the commit/clear must not wait the next interval tick). */
-    onCleared(callback: (sessionID: string) => void): void {
-      revertCleared.push(callback);
-    },
-    /** The marked sessions (the truth-check watcher reads them every 60s). */
-    revertingSessions(): Array<string> {
-      return [...reverting];
-    },
-    /** Un-hold NOW (the truth check: the stream lied or the session died). */
-    unstageRevert(sessionID: string): void {
-      reverting.delete(sessionID);
-      revertingSince.delete(sessionID);
-    },
-    /** When the revert was staged (epoch ms, the truth-check timer reads it
-     * for the operator alert). */
-    revertingSince(sessionID: string): number | undefined {
-      return revertingSince.get(sessionID);
-    },
-    /** The boot scan: the Session.Info.revert field (present = staged) seeds
-     * the set - a revert staged BEFORE this process started is invisible to
-     * the event stream. */
-    seedReverting(sessionID: string, since?: number): void {
-      reverting.add(sessionID);
-      revertingSince.set(sessionID, since ?? Date.now());
     },
   };
 }
@@ -207,15 +163,12 @@ export type WakeOptions = {
 
 export type WakeHandle = {
   stop(): void;
-  /** Force a tick NOW (0.34.9): the revert commit/clear nudges the loop - the
-   * resumed claim does not wait for the next interval tick. */
-  nudge(): void;
 };
 
 export const DEFAULT_WAKE_INTERVAL_MS = 30_000;
 /** The escalation defaults (0.34.9 round 10, the spec): ONE constant each,
- * reused by resolveEscalationTarget, the wake gate and the revert watcher.
- * ONLY an explicit escalateRole: "" disables the escalation. */
+ * reused by resolveEscalationTarget and the wake gate. ONLY an explicit
+ * escalateRole: "" disables the escalation. */
 export const DEFAULT_ESCALATE_ROLE = "orchestrator";
 export const DEFAULT_LEAD_ROLE = "lead";
 export const DEFAULT_WAKE_COOLDOWN_MS = 60000;
@@ -353,7 +306,7 @@ export function escalateBox(
 export function startWakeLoop(options: WakeOptions): WakeHandle {
   const interval = options.intervalMs ?? DEFAULT_WAKE_INTERVAL_MS;
   if (interval <= 0) {
-    return { stop: () => {}, nudge: () => {} };
+    return { stop: () => {} };
   }
   // Token economy (0.16.0): pool broadcasts never wake by default; since
   // 0.17.0 the sender can flag one deliberate broadcast wake:true.
@@ -777,9 +730,6 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
     fallbackPoller = setInterval(() => void maybeTick(false), 250);
   }
   return {
-    nudge: () => {
-      void maybeTick(true);
-    },
     stop: () => {
       stopped = true;
       clearInterval(timer);

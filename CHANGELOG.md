@@ -21,17 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-guard at every step: target === box = nothing. The pool match rides
   `json_each` (the LIKE wildcards `_`/`%` are dead).
 - The disabled mode (escalateRole EMPTY STRING ONLY) = NO resolve, NO
-  escalated_at claim, NO warn - the revert watcher 6h alert included (the
-  full silence). Unset = the DEFAULT "orchestrator" (the escalation is ON
-  by default, the Greg spec 0.34.9 round 10).
-- The revert watcher truth-check: every 60s the marked sessions are
-  re-verified against the HOST (ctx.session.get(id).revert - the stream can
-  lie), the stale stream entry un-holds, a still-staged session past 6h
-  alerts the operator ONCE as kind fyi (NEVER prompts the BLOCKED session -
-  admitted, never executed, replayed on commit = the token burn). The
-  watcher stops in cleanup() BEFORE db.close().
+  escalated_at claim, NO warn. Unset = the DEFAULT "orchestrator" (the
+  escalation is ON by default, the Greg spec 0.34.9 round 10).
 - The revert warn fires once per pause and re-arms after a drain (the 2nd
   revert stagé re-warns).
+- The revert gate source = the host's `Session.revert` field via the session
+  lister (SINGLE source, KISS/YAGNI round 11): it covers the pre-boot revert
+  and self-heals within 10s on commit/clear. The event-based revert tracking
+  (the tracker's session.revert.* handling), the revert watcher, the 6h
+  operator alert, the 24h alert budget and the `WakeHandle.nudge()` were
+  REMOVED (YAGNI: the mesh is not an operator-alerting system for session
+  state - the TUI already shows a staged revert).
 
 ### Added
 
@@ -41,8 +41,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The wake loop re-subscribes with backoff (the stream death ended the
   tracking forever) and resyncs `running` on every resume (the events lost
   during the outage are never replayed).
-- The WakeHandle `nudge()`: the revert commit/clear nudges the loop (the
-  resumed claim does not wait the next interval tick).
 
 ## [0.34.8] - 2026-11-29
 

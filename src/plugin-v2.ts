@@ -11,7 +11,6 @@ import {
   listMailboxes,
   mailboxByBindKey,
   mailboxByName,
-  mailboxBySession,
   mailboxesBySession,
   boardGet,
   listLocalOnlyMailboxes,
@@ -48,14 +47,7 @@ import {
   type OutboxPayload,
 } from "./lib/outbox.js";
 import { ackEvent, openPeerStream } from "./lib/stream.js";
-import {
-  DEFAULT_ESCALATE_ROLE,
-  DEFAULT_LEAD_ROLE,
-  startWakeLoop,
-  createExecutionTracker,
-  resolveEscalationTarget,
-  type HostEvent,
-} from "./lib/wake.js";
+import { startWakeLoop, createExecutionTracker, type HostEvent } from "./lib/wake.js";
 import { startSessionLister } from "./lib/sessions.js";
 import { MESH_GUIDANCE } from "./lib/guidance.js";
 import { pluginWarn, storeLogDir } from "./lib/plugin-log.js";
@@ -229,13 +221,6 @@ export const MeshV2 = Plugin.define({
       );
     }
 
-    // The revert watcher (0.34.8 round 3, the PO audit): a staged revert
-    // = the synthetic prompts ADMITTED but never EXECUTED. The truth check:
-    // every 60s the marked sessions are re-verified against the HOST
-    // (ctx.session.get(id).revert) - the stream can lie, the field cannot.
-    // Past the operator alert threshold (6h): ONE fyi alert (never a wake -
-    // the brainforge incident: the operator missed the cause for 43h).
-    const revertAlertThresholdMs = 6 * 3600_000;
     const escalateTo = options.escalateTo;
     const escalateConfigured = typeof escalateTo === "string" && escalateTo.length > 0;
     if (escalateConfigured) {
@@ -243,115 +228,6 @@ export const MeshV2 = Plugin.define({
         storeLogDir(db.path),
         "options.escalateTo is DEPRECATED (0.34.9): the escalation resolves by ROLE (escalateRole/leadRole) - the override is removed in the next release",
       );
-    }
-    let revertWatcher: ReturnType<typeof setInterval> | undefined;
-    const alertRevertPending = new Map<string, number>(); // alert budget: (session, staging stamp) -> the last alert ts
-    if (typeof ctx.session.get === "function") {
-      revertWatcher = setInterval(() => {
-        // The memory bound (0.34.9, the review round 10bis): a budget entry
-        // not alerted for > 24h is pruned (a stale staging period). The
-        // re-alert cadence lives in the gate below: ONE fyi per 24h per
-        // pause - the operator reminder, never the 23-hourly spam.
-        const nowMs = Date.now();
-        for (const [key, lastAlert] of alertRevertPending) {
-          if (nowMs - lastAlert > 24 * 3600_000) alertRevertPending.delete(key);
-        }
-        // The UNION (0.34.9 round 7, the PO audit point b): the tracker
-        // sessions (the stream events) AND the lister seeds (a revert staged
-        // PRE-restart - the brainforge case: the stream never saw it).
-        for (const sessionID of new Set([
-          ...executions.revertingSessions(),
-          ...liveSessions.revertingSessions(),
-        ])) {
-          void ctx.session
-            .get({ sessionID })
-            .then((info: { revert?: unknown } | null | undefined) => {
-              const stillStaged = info?.revert !== undefined && info?.revert !== null;
-              if (!stillStaged) {
-                // The stream lied (stale): un-hold NOW. The alert budget is
-                // keyed by (session, staging stamp) - a re-stage re-opens it
-                // with the fresh stamp, no explicit delete rides here.
-                executions.unstageRevert(sessionID);
-                return;
-              }
-              const since =
-                executions.revertingSince(sessionID) ?? liveSessions.revertingSince?.(sessionID);
-              const heldMs = since === undefined ? 0 : Date.now() - since;
-              // The once-per-PAUSE (0.34.9 round 10 bis): keyed by (session,
-              // staging stamp) - a clear + re-stage (event OR lister seed)
-              // opens a NEW period with the fresh stamp. The lister purges the
-              // seed before any watcher tick can truth-check a clear, so a
-              // session-keyed map would stay stuck across periods. The
-              // cadence (0.34.9 round 10ter): ONE fyi per 24h per pause - the
-              // value = the last alert ts, the gate re-alerts past 24h.
-              const alertKey = `${sessionID}:${since}`;
-              const lastAlert = alertRevertPending.get(alertKey);
-              if (
-                heldMs > revertAlertThresholdMs &&
-                (lastAlert === undefined || nowMs - lastAlert > 24 * 3600_000)
-              ) {
-                alertRevertPending.set(alertKey, nowMs);
-                // The ONLY disable (the spec, the round-10 asymmetry): an
-                // explicit escalateRole "" disables EVERYTHING - the starvation
-                // AND this watcher. Full silence: no fyi, no log line.
-                if (options.escalateRole === "") return;
-                const age = Math.round(heldMs / 3600_000);
-                // The SAME resolution as the starvation path (0.34.9 round 10,
-                // the brief fix 3): the deprecated escalateTo override if set,
-                // else the role resolver on the box bound to this session.
-                const overrideBox = escalateConfigured ? mailboxByName(db, escalateTo!) : null;
-                const boundBox = mailboxBySession(db, sessionID);
-                const target = overrideBox
-                  ? overrideBox
-                  : boundBox
-                    ? resolveEscalationTarget(db, boundBox.name, {
-                        escalateRole: options.escalateRole ?? DEFAULT_ESCALATE_ROLE,
-                        ...(options.leadRole !== undefined
-                          ? { leadRole: options.leadRole }
-                          : { leadRole: DEFAULT_LEAD_ROLE }),
-                      })
-                    : null;
-                // No target: ONE plugin.log line per pause (the brief fix 3)
-                // - no mail, no write, no channel guesswork.
-                if (!target) {
-                  pluginWarn(
-                    storeLogDir(db.path),
-                    `revert staged ${age}h on session ${sessionID.slice(0, 8)} - wake BLOCKED, no escalation target on this node`,
-                  );
-                  return;
-                }
-                // kind fyi (the 0.34.8 rule): the alert NEVER prompts the
-                // BLOCKED session (admitted, never executed, replayed on
-                // commit = the token burn) - it rides to the target's box.
-                deliverMessage(db, {
-                  from: "mesh-wake",
-                  to_box: target.name,
-                  subject: `alert: revert staged ${age}h on session ${sessionID.slice(0, 8)}`,
-                  body:
-                    `Session ${sessionID.slice(0, 8)} has a STAGED revert - every mesh-mail ` +
-                    `is admitted but never executes. Commit or clear the revert to un-hold the wake.`,
-                  kind: "fyi",
-                });
-              }
-            })
-            .catch((error) => {
-              // The session is GONE (dead): un-hold, nothing to wait for.
-              // Any other throw (a DB busy transient): the revert state is
-              // UNKNOWN - do NOT un-hold (a premature un-hold = the flash
-              // burn for nothing), the next 60s tick retries.
-              const message = error instanceof Error ? error.message : String(error);
-              if (message.includes("not open") || message.includes("does not exist")) {
-                executions.unstageRevert(sessionID);
-              } else {
-                pluginWarn(
-                  storeLogDir(db.path),
-                  `revert truth-check failed for session ${sessionID.slice(0, 8)} - the state stays held: ${message}`,
-                );
-              }
-            });
-        }
-      }, 60_000);
-      if (typeof revertWatcher.unref === "function") revertWatcher.unref();
     }
 
     let advertiseHandle: AdvertiseHandle | null = null;
@@ -667,8 +543,10 @@ export const MeshV2 = Plugin.define({
       ...(options.debugWake ? { debugWake: true } : {}),
       sessionKnown: (sessionID) => sessionsSeen.has(sessionID) || liveSessions.has(sessionID),
       sessionRunning: (sessionID) => running.has(sessionID),
-      sessionReverting: (sessionID) =>
-        executions.isReverting(sessionID) || liveSessions.isReverting(sessionID),
+      // The SINGLE source (0.34.9 round 11, KISS): the host's Session.revert
+      // via the session lister - it covers the pre-boot revert and self-heals
+      // within 10s on commit/clear.
+      sessionReverting: (sessionID) => liveSessions.isReverting(sessionID),
       // The role resolver (0.34.9): both roles reach the wake loop - the
       // deprecated escalateTo override rides too (the warn at load).
       ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
@@ -694,11 +572,6 @@ export const MeshV2 = Plugin.define({
         return ctx.session.prompt(input);
       },
     });
-
-    // The revert commit/clear nudges the loop (0.34.8: the resumed claim
-    // does not wait the next interval tick - the e2e 1b asserts the run
-    // starts < 2s after the commit).
-    executions.onCleared(() => wake.nudge());
 
     // Standing anti-narration directive in every session's system prompt: the
     // v2 session context hook is the supported injection point (the context's
@@ -860,9 +733,6 @@ export const MeshV2 = Plugin.define({
       stopAllWorkers(db);
       advertiseHandle?.close();
       browseHandle?.close();
-      // The revert truth-check timer: stopped BEFORE db.close() (a late tick
-      // would call deliverMessage on a closed DB).
-      if (revertWatcher) clearInterval(revertWatcher);
       rpc.dispose();
       await guidance?.dispose();
       await Promise.all([
