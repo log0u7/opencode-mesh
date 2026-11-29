@@ -143,11 +143,7 @@ export type WakeOptions = {
   /** A revert staged on the session (0.34.8): the synthetic prompts will
    * not execute — hold the claim, warn once, resume at the commit. */
   sessionReverting?: (sessionID: string) => boolean;
-  /** How long a reverting state may hold the claim without an event (0.34.9):
-   * a revert staged and never committed/cleared = the gate mute forever. The
-   * reaper un-holds the claim past this TTL (the operator's safety valve).
-   * Default 24h, 0 = no reaper. */
-  revertingTtlMs?: number;
+
   /** The escalation target mailbox (the box starved through
    * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default: DISABLED (unset = no
    * escalation claim, no write, no warn). */
@@ -411,6 +407,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           lastUnread.delete(box.name);
           escalated.delete(box.name);
           revertingWarned.delete(box.name);
+          escalateWarnedOnce.delete(box.name);
           // The DB flag re-arms too (0.34.8): a full drain = the starvation
           // period ended — the next starvation re-alerts.
           options.db.conn.run(
@@ -494,10 +491,18 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           // The disabled mode (escalateRole "" = unset): NO resolve, NO
           // escalated_at claim, NO warn - the claim does nothing here.
           if (escalateEnabled) {
-            const target = resolveEscalationTarget(options.db, box.name, {
-              ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
-              ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
-            });
+            // The deprecated escalateTo override (0.34.9): set = the explicit
+            // target name wins (the JSDoc contract - an operator with
+            // escalateTo + escalateRole unset must still escalate).
+            const target =
+              options.escalateTo !== undefined && options.escalateTo.length > 0
+                ? { name: options.escalateTo }
+                : resolveEscalationTarget(options.db, box.name, {
+                    ...(options.escalateRole !== undefined
+                      ? { escalateRole: options.escalateRole }
+                      : {}),
+                    ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+                  });
             // The self-guard: target === box = nothing (a starving lead
             // escalates to the orchestrator, never to itself).
             if (target && target.name === box.name) {

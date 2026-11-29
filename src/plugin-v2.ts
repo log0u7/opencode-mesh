@@ -279,10 +279,21 @@ export const MeshV2 = Plugin.define({
                 });
               }
             })
-            .catch(() => {
-              // The session is gone (dead): un-hold, nothing to wait for.
-              executions.unstageRevert(sessionID);
-              alertRevertPending.delete(sessionID);
+            .catch((error) => {
+              // The session is GONE (dead): un-hold, nothing to wait for.
+              // Any other throw (a DB busy transient): the revert state is
+              // UNKNOWN - do NOT un-hold (a premature un-hold = the flash
+              // burn for nothing), the next 60s tick retries.
+              const message = error instanceof Error ? error.message : String(error);
+              if (message.includes("not open") || message.includes("does not exist")) {
+                executions.unstageRevert(sessionID);
+                alertRevertPending.delete(sessionID);
+              } else {
+                pluginWarn(
+                  storeLogDir(db.path),
+                  `revert truth-check failed for session ${sessionID.slice(0, 8)} - the state stays held: ${message}`,
+                );
+              }
             });
         }
       }, 60_000);
