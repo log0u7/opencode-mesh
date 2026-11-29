@@ -23,6 +23,10 @@ export type PluginOptions = {
   wake?: boolean;
   /** Wake poll interval in ms (default 5000). */
   wakeIntervalMs?: number;
+  /** How long a staged revert may hold the wake claim (0.34.9, default 24h):
+   * past the TTL the reaper un-holds the claim (the operator's safety valve).
+   * 0 disables the reaper. */
+  revertingTtlMs?: number;
   /** Wake on pool broadcasts too (default false): only direct mail wakes,
    * fanouted pool mail is read on natural turns or via mesh_journal. Since
    * 0.17.0 a sender can flag one broadcast wake:true; this option wakes

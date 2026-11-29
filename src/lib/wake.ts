@@ -50,6 +50,7 @@ const RUNNING_END = new Set([
 
 export function createExecutionTracker(backing = new Set<string>()) {
   const reverting = new Set<string>();
+  const revertingSince = new Map<string, number>();
   return {
     /** Feed every host event; unknown shapes are ignored. */
     observe(event: HostEvent): void {
@@ -61,10 +62,12 @@ export function createExecutionTracker(backing = new Set<string>()) {
       // wake must hold the claim until the operator commits or clears.
       if (type === "session.revert.staged") {
         reverting.add(sessionID);
+        revertingSince.set(sessionID, Date.now());
         return;
       }
       if (type === "session.revert.cleared" || type === "session.revert.committed") {
         reverting.delete(sessionID);
+        revertingSince.delete(sessionID);
         return;
       }
       const statusType = event.data?.status?.type ?? event.properties?.status?.type;
@@ -82,11 +85,34 @@ export function createExecutionTracker(backing = new Set<string>()) {
     isReverting(sessionID: string): boolean {
       return reverting.has(sessionID);
     },
+    /** The safety valve (0.34.9): a revert staged and never committed =
+     * the gate mute forever. The reaper un-holds the claim. */
+    clearReverting(sessionID: string): void {
+      reverting.delete(sessionID);
+    },
+    /** When the revert was staged (epoch ms): the TTL reaper reads it. */
+    revertingSince(sessionID: string): number | undefined {
+      return revertingSince.get(sessionID);
+    },
     /** The boot scan: the Session.Info.revert field (present = staged) seeds
      * the set - a revert staged BEFORE this process started is invisible to
      * the event stream. */
-    seedReverting(sessionID: string): void {
+    seedReverting(sessionID: string, since?: number): void {
       reverting.add(sessionID);
+      revertingSince.set(sessionID, since ?? Date.now());
+    },
+    /** The safety valve reaper (0.34.9): a revert staged past the TTL = the
+     * gate mute forever - un-hold it (the operator's valve, default 24h). */
+    reapReverting(now: number, ttlMs: number): Array<string> {
+      const reaped: Array<string> = [];
+      for (const [sessionID, since] of revertingSince) {
+        if (now - since > ttlMs) {
+          reaped.push(sessionID);
+          reverting.delete(sessionID);
+          revertingSince.delete(sessionID);
+        }
+      }
+      return reaped;
     },
   };
 }
@@ -117,6 +143,11 @@ export type WakeOptions = {
   /** A revert staged on the session (0.34.8): the synthetic prompts will
    * not execute — hold the claim, warn once, resume at the commit. */
   sessionReverting?: (sessionID: string) => boolean;
+  /** How long a reverting state may hold the claim without an event (0.34.9):
+   * a revert staged and never committed/cleared = the gate mute forever. The
+   * reaper un-holds the claim past this TTL (the operator's safety valve).
+   * Default 24h, 0 = no reaper. */
+  revertingTtlMs?: number;
   /** The escalation target mailbox (the box starved through
    * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default "orq". */
   escalateTo?: string;
@@ -170,6 +201,9 @@ export type WakeOptions = {
 
 export type WakeHandle = {
   stop(): void;
+  /** Force a tick NOW (0.34.9): the revert commit/clear nudges the loop - the
+   * resumed claim does not wait for the next interval tick. */
+  nudge(): void;
 };
 
 export const DEFAULT_WAKE_INTERVAL_MS = 30_000;
@@ -225,11 +259,11 @@ export function escalateBox(
   cycles: number,
   subject: string | null,
   escalated: Map<string, number>,
-): void {
+): boolean {
   // A box never escalates to ITSELF (the 0.33.4-3): orq starving would DM
   // orq, the self-wake loops.
-  if (box === escalateTo) return;
-  if (escalated.has(box)) return;
+  if (box === escalateTo) return false;
+  if (escalated.has(box)) return false;
   // The orchestrator mailbox resolves first: absent at escalation time =
   // the skip is LOGGED (the deliveries keep their escalated_at - the
   // atomic claim already marked them; the alert for THIS starvation period
@@ -239,7 +273,7 @@ export function escalateBox(
       storeLogDir(db.path),
       `escalation skipped: no '${escalateTo}' mailbox on this node — the box '${box}' stays starved silently`,
     );
-    return;
+    return false;
   }
   escalated.set(box, cycles);
   deliverMessage(db, {
@@ -255,12 +289,13 @@ export function escalateBox(
       `(the last subject: ${subject ?? "unknown"}). The wake backoff is at its cap. ` +
       `Action: a check-in from the owning session (mesh_inbox) or a re-register.`,
   });
+  return true;
 }
 
 export function startWakeLoop(options: WakeOptions): WakeHandle {
   const interval = options.intervalMs ?? DEFAULT_WAKE_INTERVAL_MS;
   if (interval <= 0) {
-    return { stop: () => {} };
+    return { stop: () => {}, nudge: () => {} };
   }
   // Token economy (0.16.0): pool broadcasts never wake by default; since
   // 0.17.0 the sender can flag one deliberate broadcast wake:true.
@@ -405,7 +440,23 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
                 WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
               [box.name, FATIGUE_MAX_FLASHES + 1],
             )?.n;
-            escalateBox(options.db, escalateTo, box.name, starved ?? 0, stat.subject, escalated);
+            const alerted = escalateBox(
+              options.db,
+              escalateTo,
+              box.name,
+              starved ?? 0,
+              stat.subject,
+              escalated,
+            );
+            if (!alerted) {
+              // The escalation was refused (late-registered orq, the self-wake
+              // guard): un-mark the claim so the NEXT cycle boundary retries -
+              // the flag must not swallow the alert forever.
+              options.db.conn.run(
+                `UPDATE deliveries SET escalated_at = NULL WHERE to_box = ? AND escalated_at IS NOT NULL`,
+                [box.name],
+              );
+            }
           }
           continue;
         }
@@ -634,6 +685,9 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
     fallbackPoller = setInterval(() => void maybeTick(false), 250);
   }
   return {
+    nudge: () => {
+      void maybeTick(true);
+    },
     stop: () => {
       stopped = true;
       clearInterval(timer);

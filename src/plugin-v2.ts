@@ -220,6 +220,18 @@ export const MeshV2 = Plugin.define({
       );
     }
 
+    // The revert reaper (0.34.9): a revert staged and never committed =
+    // the gate mute forever. The timer un-holds past the TTL (the
+    // operator's safety valve; default 24h, 0 = disabled).
+    const revertingTtlMs = options.revertingTtlMs ?? 24 * 3600_000;
+    let revertReaper: ReturnType<typeof setInterval> | undefined;
+    if (revertingTtlMs > 0) {
+      revertReaper = setInterval(() => {
+        executions.reapReverting(Date.now(), revertingTtlMs);
+      }, 60_000);
+      if (typeof revertReaper.unref === "function") revertReaper.unref();
+    }
+
     let advertiseHandle: AdvertiseHandle | null = null;
     let browseHandle: { close(): void; refresh(): void } | null = null;
     if (options.advertise !== false) {
@@ -283,13 +295,24 @@ export const MeshV2 = Plugin.define({
     const sessionsSeen = new Set<string>();
     const executions = createExecutionTracker(running);
     const trackExecutions = async () => {
-      try {
-        for await (const event of ctx.event.subscribe()) {
-          executions.observe(event as HostEvent);
+      // The re-subscribe loop (0.34.9, the PO audit): a stream DEATH (the
+      // catch) used to end the tracking FOREVER - the revert gate went
+      // mute silently. The retry with backoff keeps the tracker alive.
+      let backoff = 1_000;
+      for (;;) {
+        try {
+          for await (const event of ctx.event.subscribe()) {
+            executions.observe(event as HostEvent);
+            backoff = 1_000; // a live stream resets the backoff
+          }
+        } catch {
+          // The stream died: retry, the backoff doubles (capped 60s).
+          console.warn(
+            `[opencode-mesh] execution event stream died - re-subscribing in ${backoff / 1000}s`,
+          );
+          await new Promise((r) => setTimeout(r, backoff));
+          backoff = Math.min(backoff * 2, 60_000);
         }
-      } catch {
-        // Event stream unavailable: the wake loop then treats every existing
-        // session as idle (pre-0.9.4 behavior).
       }
     };
     void trackExecutions();
