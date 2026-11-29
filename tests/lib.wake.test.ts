@@ -1749,6 +1749,56 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
     expect(alerts[0]?.kind).toBe("fyi");
     db.close();
   });
+
+  it("two startWakeLoop on TWO CONNECTIONS of one FILE db: the cross-connection single-flight (0.34.8 round 5)", async () => {
+    const fdir = mkdtempSync(join(tmpdir(), "mesh-atomic-file-"));
+    try {
+      // Two REAL connections on one file (the two opencode processes).
+      const connA = openMeshDb(join(fdir, "mesh.db"));
+      const connB = openMeshDb(join(fdir, "mesh.db"));
+      const prompts: Array<{ sessionID: string; text: string }> = [];
+      const prompt = vi.fn(async (sessionID: string, text: string) => {
+        prompts.push({ sessionID, text });
+      });
+      registerMailbox(connA, { name: "a", session_id: "s1", now: 1000 });
+      registerMailbox(connA, { name: "orq", session_id: "s2", now: 1000 });
+      for (let i = 0; i < 6; i++) {
+        deliverMessage(connA, {
+          from: "n",
+          to_box: "a",
+          subject: `m${i}`,
+          body: "b",
+          created_at: 1000 + i,
+        });
+      }
+      connA.conn.run("UPDATE deliveries SET flash_count = 99");
+      // Connection B sees the deliveries (the WAL visibility) and runs its
+      // own loop: the atomic UPDATE claims through the file.
+      const hB = startWakeLoop({
+        db: connB,
+        prompt,
+        sessionKnown: () => true,
+        intervalMs: 10,
+        cooldownMs: 5000,
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      hB.stop();
+      const alerts = connA.conn.all<{ kind: string }>(
+        "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+      );
+      expect(alerts).toHaveLength(1); // the cross-connection single-flight
+      expect(alerts[0]?.kind).toBe("fyi");
+      // The escalated_at = set on the file: connection A reads it.
+      const flagged = connA.conn.get<{ escalated_at: number | null }>(
+        "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+      );
+      expect(flagged?.escalated_at).not.toBeNull();
+      connA.close();
+      connB.close();
+    } finally {
+      rmSync(fdir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("the revert warn = once per pause (0.34.8 review)", () => {
@@ -1781,6 +1831,50 @@ describe("the revert warn = once per pause (0.34.8 review)", () => {
       handle.stop();
       const gateLines = warns.filter((w) => w.includes("wake paused: revert staged"));
       expect(gateLines).toHaveLength(1); // ONCE, not per tick
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("the revert warn re-arm after a drain (0.34.8 round 5)", () => {
+  it("warn once -> drain (the stat gone) -> the flag cleared -> a 2nd revert stagé re-warns", async () => {
+    const warns: string[] = [];
+    const pluginLog = await import("../src/lib/plugin-log.js");
+    const spy = vi.spyOn(pluginLog, "pluginWarn").mockImplementation((_dir, msg) => {
+      warns.push(msg);
+    });
+    try {
+      const db = openMeshDb(":memory:");
+      const prompts: Array<{ sessionID: string; text: string }> = [];
+      const prompt = vi.fn(async (sessionID: string, text: string) => {
+        prompts.push({ sessionID, text });
+      });
+      const reverting = new Set<string>();
+      registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+      deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+      reverting.add("s1");
+      const handle = startWakeLoop({
+        db,
+        prompt,
+        sessionKnown: () => true,
+        sessionReverting: (sid) => reverting.has(sid),
+        intervalMs: 5,
+        cooldownMs: 5000,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      // The operator drains the box (the stat gone): the flag clears.
+      db.conn.run("DELETE FROM deliveries WHERE to_box = 'a'");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(warns.filter((w) => w.includes("wake paused")).length).toBe(1);
+      // A 2nd revert stagé (a fresh mail, the box back): re-warned.
+      reverting.delete("s1");
+      await new Promise((r) => setTimeout(r, 30));
+      deliverMessage(db, { from: "n", to_box: "a", subject: "s2", body: "b", created_at: 3000 });
+      reverting.add("s1");
+      await new Promise((r) => setTimeout(r, 40));
+      handle.stop();
+      expect(warns.filter((w) => w.includes("wake paused")).length).toBe(2);
     } finally {
       spy.mockRestore();
     }
