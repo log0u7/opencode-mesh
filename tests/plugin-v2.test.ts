@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -617,5 +617,70 @@ describe("the /mesh board and inbox RPC bridges (0.34.0)", () => {
     const all = (await rpcHandlers.board?.({})) as { rows: Array<{ box: string }> };
     expect(all?.rows.map((r) => r.box).sort()).toEqual(["a", "b"]);
     await cleanup?.();
+  });
+});
+
+describe("the revert event is no longer a source (0.34.9 round 11, KISS)", () => {
+  it("a session.revert.staged EVENT alone (the lister says no revert) changes nothing: the wake flashes", async () => {
+    vi.useFakeTimers();
+    const eventQueue: Array<Record<string, unknown>> = [];
+    let wake: (() => void) | null = null;
+    const dir = tmpDataDir();
+    const { ctx } = fakeCtx(dir, {
+      // The lister: the session listed PLAIN (no revert field) - the ONLY
+      // source (the host's Session.revert via the lister).
+      sessionList: async () => ({ data: [{ id: "s1" }] }),
+    });
+    (ctx as { event: unknown }).event = {
+      subscribe: () =>
+        (async function* () {
+          for (;;) {
+            if (eventQueue.length === 0) {
+              await new Promise<void>((r) => {
+                wake = r;
+              });
+            }
+            yield eventQueue.shift();
+          }
+        })(),
+    };
+    const pushEvent = (event: Record<string, unknown>): void => {
+      eventQueue.push(event);
+      wake?.();
+      wake = null;
+    };
+    const cleanup = await pluginModule.setup(ctx);
+    const peer = openMeshDb(`${dir}/mesh.db`);
+    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
+    const count = () =>
+      peer.conn.all<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+      )[0]?.n;
+    try {
+      // The EVENT alone, consumed BEFORE any mail: the tracker no longer
+      // consumes it - the wake flashes normally (no hold, no fyi, no
+      // watcher). The advance stays < 60s: the be26635 watcher would un-hold
+      // at its first truth-check tick - the RED window is the hold itself.
+      pushEvent({ type: "session.revert.staged", data: { sessionID: "s1" } });
+      await vi.advanceTimersByTimeAsync(1_000); // the event consumed
+      deliverMessage(peer, {
+        from: "n",
+        to_box: "a",
+        subject: "the mail",
+        body: "b",
+        created_at: 1000,
+      });
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM deliveries WHERE to_box = 'a' AND flash_count > 0",
+        )[0]?.n,
+      ).toBeGreaterThan(0); // the flash fired: the event changed nothing
+      expect(count()).toBe(0); // no watcher fyi (the watcher is gone)
+    } finally {
+      await cleanup?.();
+      vi.useRealTimers();
+      peer.close();
+    }
   });
 });

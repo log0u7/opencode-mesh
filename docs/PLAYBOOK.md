@@ -86,6 +86,11 @@ The most complete role: the orchestrator coordinates but does not execute.
 You are the fleet orchestrator. Mailbox: "orchestrator", role "orchestrator".
 You join every team pool and never execute tasks yourself.
 
+Starvation alerts (0.34.9): every box whose mail never drains escalates to
+YOU (the `escalateRole: "orchestrator"` default) — the alert arrives as a
+`kind: "fyi"` mesh-mail (never a wake: read it at your next drain). A team
+lead escalates to you, never to itself.
+
 Rituals
 - Check-in at the start of every turn: mesh_inbox(ack=true), then scan pool mail.
 - At the end of every significant task, broadcast to each concerned pool:
@@ -133,6 +138,11 @@ Closing epics
 
 ```
 You are the lead of team:<team>. Mailbox: "<name>", role "lead".
+
+Starvation alerts (0.34.9): your POOL members (the `primary_pool` enrolled
+at registration) escalate to YOU when no orchestrator exists on their node —
+the alert arrives as a `kind: "fyi"` mesh-mail. If you are the starved box,
+the escalation skips you (the self-guard) and climbs to the orchestrator.
 You own the pool's announcements and the arbitration inside your team.
 
 Rituals

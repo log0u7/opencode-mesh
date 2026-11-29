@@ -50,6 +50,7 @@ import { ackEvent, openPeerStream } from "./lib/stream.js";
 import { startWakeLoop, createExecutionTracker, type HostEvent } from "./lib/wake.js";
 import { startSessionLister } from "./lib/sessions.js";
 import { MESH_GUIDANCE } from "./lib/guidance.js";
+import { pluginWarn, storeLogDir } from "./lib/plugin-log.js";
 import { MeshRpc, snapshotFromMesh } from "./rpc.js";
 import { buildToolSpecs, WORKER_TOOL_BLOCKLIST, type ToolSpec } from "./tools.js";
 import { defaultDataDir, parseOptions, addressingOptions, type PluginOptions } from "./options.js";
@@ -220,6 +221,15 @@ export const MeshV2 = Plugin.define({
       );
     }
 
+    const escalateTo = options.escalateTo;
+    const escalateConfigured = typeof escalateTo === "string" && escalateTo.length > 0;
+    if (escalateConfigured) {
+      pluginWarn(
+        storeLogDir(db.path),
+        "options.escalateTo is DEPRECATED (0.34.9): the escalation resolves by ROLE (escalateRole/leadRole) - the override is removed in the next release",
+      );
+    }
+
     let advertiseHandle: AdvertiseHandle | null = null;
     let browseHandle: { close(): void; refresh(): void } | null = null;
     if (options.advertise !== false) {
@@ -281,15 +291,42 @@ export const MeshV2 = Plugin.define({
     // Session records outlive their process — ctx.session.get would call a
     // dead pre-restart session "alive".
     const sessionsSeen = new Set<string>();
+    // The dispose flag (hoisted for the trackExecutions loop - the TDZ: the
+    // loop reads it before the 771 declaration otherwise).
+    let disposed = false;
     const executions = createExecutionTracker(running);
     const trackExecutions = async () => {
-      try {
-        for await (const event of ctx.event.subscribe()) {
-          executions.observe(event as HostEvent);
+      // The re-subscribe loop (0.34.9 round 2, the PO audit): a stream DEATH
+      // (the catch) or a FINISHED stream (the iteration ends - the shutdown
+      // path) must not end the tracking forever. On every resume the
+      // `running` set is RESET and re-synced from the real session statuses
+      // (the events lost during the outage = a "running" permanent - the
+      // silent brainforge). The loop stops on dispose.
+      let backoff = 1_000;
+      for (;;) {
+        if (disposed) return;
+        try {
+          for await (const event of ctx.event.subscribe()) {
+            executions.observe(event as HostEvent);
+            backoff = 1_000; // a live stream resets the backoff
+          }
+        } catch (error) {
+          // The stream died (an error): the retry, the backoff doubles
+          // (capped 60s). The warn rides the plugin log (under serve the
+          // console is /dev/null).
+          pluginWarn(
+            storeLogDir(db.path),
+            `execution event stream died - re-subscribing in ${backoff / 1000}s: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
         }
-      } catch {
-        // Event stream unavailable: the wake loop then treats every existing
-        // session as idle (pre-0.9.4 behavior).
+        await new Promise((r) => setTimeout(r, backoff));
+        backoff = Math.min(backoff * 2, 60_000);
+        // The resync (the events lost during the outage are never replayed):
+        // running.clear() - the NEXT session.status/busy re-fills it, and a
+        // mid-run session re-signals busy within its next step boundary.
+        running.clear();
       }
     };
     void trackExecutions();
@@ -506,9 +543,15 @@ export const MeshV2 = Plugin.define({
       ...(options.debugWake ? { debugWake: true } : {}),
       sessionKnown: (sessionID) => sessionsSeen.has(sessionID) || liveSessions.has(sessionID),
       sessionRunning: (sessionID) => running.has(sessionID),
-      sessionReverting: (sessionID) =>
-        executions.isReverting(sessionID) || liveSessions.isReverting(sessionID),
-      escalateTo: options.escalateTo ?? "orq",
+      // The SINGLE source (0.34.9 round 11, KISS): the host's Session.revert
+      // via the session lister - it covers the pre-boot revert and self-heals
+      // within 10s on commit/clear.
+      sessionReverting: (sessionID) => liveSessions.isReverting(sessionID),
+      // The role resolver (0.34.9): both roles reach the wake loop - the
+      // deprecated escalateTo override rides too (the warn at load).
+      ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
+      ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+      ...(options.escalateTo !== undefined ? { escalateTo: options.escalateTo } : {}),
       prompt: (sessionID, text, messageID, description, kind) => {
         // The refonte2-C4: the SYNTHETIC delivery when the host supports it
         // (opencode >= 2.4: a synthetic message, not a user one; the
@@ -676,7 +719,6 @@ export const MeshV2 = Plugin.define({
 
     // Idempotent: a double dispose (host hot-swap racing a manual cleanup)
     // must not double-close the database or re-clear cleared timers.
-    let disposed = false;
     const cleanup = async () => {
       if (disposed) return;
       disposed = true;

@@ -33,6 +33,7 @@ function statOf(db: Parameters<typeof wakeBoxStats>[0], box: string) {
   return wakeBoxStats(db).find((s) => s.box === box);
 }
 import { openMeshDb } from "../src/lib/db.js";
+import { resolveEscalationTarget } from "../src/lib/wake.js";
 
 describe("withTransaction (the txn hygiene the ghost hunt demanded)", () => {
   it("exposes the connection's transaction state", () => {
@@ -1572,6 +1573,110 @@ describe("the asker's input channel - hardened (0.34.6, the PO audit)", () => {
     );
     expect(task?.state).toBe("failed");
     expect(task?.result).toContain("input_required expired");
+    db.close();
+  });
+});
+
+describe("the escalation target resolver a/b/c (0.34.9, the PO audit point 5)", () => {
+  const mk = (): ReturnType<typeof openMeshDb> => {
+    const db = openMeshDb(":memory:");
+    registerMailbox(db, { name: "starved", session_id: "s-st", now: 1000 });
+    return db;
+  };
+  const reg = (
+    db: ReturnType<typeof openMeshDb>,
+    name: string,
+    role: string,
+    pools: Array<string>,
+    primary: string | null = null,
+  ): void => {
+    db.conn.run(
+      `INSERT INTO mailboxes (name, session_id, role, pools, primary_pool, last_seen, created_at, registered_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        name,
+        `s-${name}`,
+        role === "" ? null : role,
+        JSON.stringify(pools),
+        primary,
+        2000,
+        1000,
+        1000,
+      ],
+    );
+  };
+
+  it("an orchestrator present -> the alert goes to it", () => {
+    const db = mk();
+    reg(db, "coord", "orchestrator", []);
+    const target = resolveEscalationTarget(db, "starved", {
+      escalateRole: "orchestrator",
+      leadRole: "lead",
+    });
+    expect(target?.name).toBe("coord");
+    db.close();
+  });
+
+  it("no orchestrator + a lead in the primary pool -> the lead", () => {
+    const db = mk();
+    reg(db, "tl", "lead", ["team:x"], "team:x");
+    // The starved box = the primary pool team:x.
+    db.conn.run("UPDATE mailboxes SET primary_pool = 'team:x' WHERE name = 'starved'");
+    const target = resolveEscalationTarget(db, "starved", {
+      escalateRole: "orchestrator",
+      leadRole: "lead",
+    });
+    expect(target?.name).toBe("tl");
+    db.close();
+  });
+
+  it("a lead only in ANOTHER pool -> null (the caller warns once, no write)", () => {
+    const db = mk();
+    reg(db, "tl", "lead", ["team:other"], "team:other");
+    db.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name = 'starved'",
+    );
+    const target = resolveEscalationTarget(db, "starved", {
+      escalateRole: "orchestrator",
+      leadRole: "lead",
+    });
+    expect(target).toBeNull();
+    db.close();
+  });
+
+  it("the starved box IS the lead + an orchestrator exists -> the orchestrator (the self-guard)", () => {
+    const db = mk();
+    reg(db, "coord", "orchestrator", []);
+    // The starved = the lead itself (the primary pool team:x).
+    db.conn.run(
+      "UPDATE mailboxes SET role = 'lead', primary_pool = 'team:x' WHERE name = 'starved'",
+    );
+    const target = resolveEscalationTarget(db, "starved", {
+      escalateRole: "orchestrator",
+      leadRole: "lead",
+    });
+    expect(target?.name).toBe("coord"); // never itself
+    db.close();
+  });
+
+  it("the starved box IS the lead + NO orchestrator -> null (the warn once)", () => {
+    const db = mk();
+    db.conn.run(
+      "UPDATE mailboxes SET role = 'lead', primary_pool = 'team:x' WHERE name = 'starved'",
+    );
+    const target = resolveEscalationTarget(db, "starved", {
+      escalateRole: "orchestrator",
+      leadRole: "lead",
+    });
+    expect(target).toBeNull();
+    db.close();
+  });
+
+  it("escalateRole '' -> the whole escalation disabled (null even with a lead)", () => {
+    const db = mk();
+    reg(db, "coord", "orchestrator", []);
+    const target = resolveEscalationTarget(db, "starved", { escalateRole: "", leadRole: "lead" });
+    expect(target).toBeNull();
     db.close();
   });
 });

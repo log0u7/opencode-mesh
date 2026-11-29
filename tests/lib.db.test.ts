@@ -389,3 +389,42 @@ describe("the generic migration gate (0.34.6, the PO audit point e)", () => {
     }
   });
 });
+
+describe("the N-1 migration gate (0.34.9, the PO audit point e)", () => {
+  it("a database at user_version N-1 gains EVERY current column at boot", () => {
+    const dir = mkdtempSync(join(tmpdir(), "mesh-mig-n1-"));
+    try {
+      // Shape N-1: boot at the CURRENT schema, regress user_version, drop the
+      // latest columns - the exact state of a database from the PREVIOUS release.
+      const db = openMeshDb(join(dir, "mesh.db"));
+      db.conn.exec("PRAGMA user_version = 28");
+      db.conn.exec("ALTER TABLE tasks DROP COLUMN input");
+      db.conn.exec("ALTER TABLE deliveries DROP COLUMN escalated_at");
+      db.close();
+
+      const booted = openMeshDb(join(dir, "mesh.db"));
+      const taskCols = booted.conn
+        .all<{ name: string }>("PRAGMA table_info(tasks)")
+        .map((r) => r.name);
+      const delCols = booted.conn
+        .all<{ name: string }>("PRAGMA table_info(deliveries)")
+        .map((r) => r.name);
+      // The FULL current column set must be present after the boot.
+      for (const col of [
+        "input",
+        "deadline_left",
+        "group_notified_at",
+        "target_node",
+        "asker_node",
+      ]) {
+        expect(taskCols, `column ${col} missing after boot`).toContain(col);
+      }
+      for (const col of ["escalated_at", "flashed_at", "flash_count"]) {
+        expect(delCols, `column ${col} missing after boot`).toContain(col);
+      }
+      booted.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

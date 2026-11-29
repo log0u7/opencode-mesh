@@ -23,6 +23,7 @@ export type PluginOptions = {
   wake?: boolean;
   /** Wake poll interval in ms (default 5000). */
   wakeIntervalMs?: number;
+
   /** Wake on pool broadcasts too (default false): only direct mail wakes,
    * fanouted pool mail is read on natural turns or via mesh_journal. Since
    * 0.17.0 a sender can flag one broadcast wake:true; this option wakes
@@ -31,8 +32,20 @@ export type PluginOptions = {
   /** One diagnostic line per wake flash (the ghost-counter hunt). */
   debugWake?: boolean;
   /** The escalation target mailbox (the box starved through
-   * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default "orq". */
+   * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default: DISABLED (unset = no
+   * escalation claim, no write, no warn)." */
+  /** DEPRECATED (0.34.9): the escalation target resolves by ROLE (see
+   * escalateRole/leadRole). This override is kept for one release, a warn
+   * fires at load. */
   escalateTo?: string;
+  /** The mailbox role that receives the starvation escalations (default
+   * "orchestrator", the PLAYBOOK l.86). Empty string disables the whole
+   * escalation. */
+  escalateRole?: string;
+  /** The mailbox role of the TEAM LEAD fallback (default "lead", the
+   * PLAYBOOK l.135): the lead of the starved box's primary_pool, when no
+   * orchestrator exists. */
+  leadRole?: string;
   /** Serve TLS on the mesh port (default true). */
   tls?: boolean;
   /** Open a documented plain-HTTP side channel on port+1 (default false). */
@@ -169,6 +182,18 @@ export function parseOptions(raw: PluginOptions | undefined): PluginOptions {
       throw new Error("opencode-mesh: options.escalateTo must be a non-empty string");
     }
     options.escalateTo = raw.escalateTo;
+  }
+  if (raw.escalateRole !== undefined) {
+    if (typeof raw.escalateRole !== "string") {
+      throw new Error("opencode-mesh: options.escalateRole must be a string");
+    }
+    options.escalateRole = raw.escalateRole;
+  }
+  if (raw.leadRole !== undefined) {
+    if (typeof raw.leadRole !== "string") {
+      throw new Error("opencode-mesh: options.leadRole must be a string");
+    }
+    options.leadRole = raw.leadRole;
   }
   if (raw.tls !== undefined) {
     if (typeof raw.tls !== "boolean") {

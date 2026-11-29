@@ -34,7 +34,8 @@ export type SessionLister = {
   /** Was this session live on this host at the last successful snapshot? */
   has(sessionID: string): boolean;
   /** A revert staged on this session (the 0.34.8 boot scan): the synthetic
-   * prompts will not execute - the wake holds the claim. */
+   * prompts will not execute - the wake holds the claim. SINGLE source of the
+   * revert state (0.34.9 round 11): the host's Session.revert field. */
   isReverting(sessionID: string): boolean;
   stop(): void;
 };
@@ -52,6 +53,7 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
   const refresh = async (): Promise<void> => {
     if (!options.list) return;
     const snapshot = new Set<string>();
+    const revertingSnapshot = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < MAX_PAGES; page += 1) {
       const res = await options.list(cursor === undefined ? {} : { cursor });
@@ -61,8 +63,7 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
         // The revert seed (0.34.8): the field present = staged (the boot
         // scan - a revert staged before this process started is invisible
         // to the event stream).
-        if (session.revert !== undefined) reverting.add(session.id);
-        else reverting.delete(session.id);
+        if (session.revert !== undefined) revertingSnapshot.add(session.id);
       }
       const next = res.cursor?.next;
       if (typeof next !== "string" || next.length === 0) break;
@@ -70,6 +71,10 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
     }
     live.clear();
     for (const id of snapshot) live.add(id);
+    // The same rebuild as live (round 12): a dropped session leaves; a
+    // throw mid-pagination never wipes the set.
+    reverting.clear();
+    for (const id of revertingSnapshot) reverting.add(id);
   };
 
   const tick = (): void => {

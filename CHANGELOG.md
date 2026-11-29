@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.9] - 2026-11-29
+
+### Fixed
+
+- The starvation escalation moved INSIDE the starvation branch (the round 2
+  blocker: the resolution ran before the flash claim every tick for every
+  box - a plain box got 0 prompts with the escalation enabled). The flash
+  path never depends on the escalation config.
+- The escalation target resolves by ROLE (the PO audit point 5): a) a LOCAL
+  mailbox whose role is `escalateRole` (default "orchestrator", the most
+  recent last_seen), b) else the team lead: a LOCAL mailbox whose role is
+  `leadRole` (default "lead") in the starved box's primary_pool (NULL falls
+  back to any pool), c) else a plugin.log warn ONCE per box, ZERO write. The
+  self-guard at every step: target === box = nothing. The pool match rides
+  `json_each` (the LIKE wildcards `_`/`%` are dead).
+- The disabled mode (escalateRole EMPTY STRING ONLY) = NO resolve, NO
+  escalated_at claim, NO warn. Unset = the DEFAULT "orchestrator" (the
+  escalation is ON by default, the Greg spec 0.34.9 round 10).
+- The revert warn fires once per pause and re-arms after a drain (the 2nd
+  revert stagé re-warns).
+- The revert gate source = the host's `Session.revert` field via the session
+  lister (SINGLE source, KISS/YAGNI round 11): it covers the pre-boot revert
+  and self-heals within 10s on commit/clear. The event-based revert tracking
+  (the tracker's session.revert.* handling), the revert watcher, the 6h
+  operator alert, the 24h alert budget and the `WakeHandle.nudge()` were
+  REMOVED (YAGNI: the mesh is not an operator-alerting system for session
+  state - the TUI already shows a staged revert).
+
+### Added
+
+- `escalateRole` (default "orchestrator") and `leadRole` (default "lead")
+  options; `escalateTo` DEPRECATED (a warn at load, the resolver replaces
+  it next release).
+- The wake loop re-subscribes with backoff (the stream death ended the
+  tracking forever) and resyncs `running` on every resume (the events lost
+  during the outage are never replayed).
+
 ## [0.34.8] - 2026-11-29
 
 ### Fixed
