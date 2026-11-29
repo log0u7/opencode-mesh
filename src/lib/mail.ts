@@ -747,6 +747,55 @@ export type WakeBoxStat = {
  * the SENDER's origin_id while the receiver regenerates a fresh local id, so
  * the rule read every cross-host DM as a fanout copy and the pool gate
  * skipped the box before the claim (the wake-dead class, seen live twice). */
+/** The escalation target resolver (0.34.9, the PO audit point 5): resolve by
+ * ROLE, in order — a) a LOCAL mailbox whose role is `escalateRole` (most
+ * recent last_seen wins), b) else the TEAM LEAD: a LOCAL mailbox whose role
+ * is `leadRole` and that is a member of the starved box's primary_pool (a
+ * NULL primary_pool falls back to any pool of the starved box), c) else
+ * null (the caller warns ONCE, no DB write). The self-guard rides at every
+ * step: a starving lead escalates to the orchestrator, never to itself.
+ * LOCAL mailboxes only (node_id IS NULL, the v1 scope). */
+export function resolveEscalationTarget(
+  db: MeshDb,
+  box: string,
+  opts: { escalateRole?: string; leadRole?: string },
+): string | null {
+  const escalateRole = opts.escalateRole === undefined ? "orchestrator" : opts.escalateRole;
+  const leadRole = opts.leadRole === undefined ? "lead" : opts.leadRole;
+  const LOCAL = "node_id IS NULL";
+  // a) The orchestrator role, most recent last_seen.
+  if (escalateRole.length > 0) {
+    const orch = db.conn.get<{ name: string }>(
+      `SELECT name FROM mailboxes WHERE role = ? AND ${LOCAL} AND name != ?
+        ORDER BY last_seen DESC LIMIT 1`,
+      [escalateRole, box],
+    );
+    if (orch) return orch.name;
+  }
+  // b) The lead of the starved box's primary pool (NULL primary_pool = any
+  // pool of the starved box).
+  const starved = db.conn.get<{ primary_pool: string | null; pools: string }>(
+    "SELECT primary_pool, pools FROM mailboxes WHERE name = ?",
+    [box],
+  );
+  if (leadRole.length > 0 && starved) {
+    const pools: Array<string> = [];
+    if (starved.primary_pool) pools.push(starved.primary_pool);
+    for (const p of JSON.parse(starved.pools || "[]") as Array<string>) {
+      if (!pools.includes(p)) pools.push(p);
+    }
+    for (const pool of pools) {
+      const lead = db.conn.get<{ name: string }>(
+        `SELECT name FROM mailboxes WHERE role = ? AND ${LOCAL} AND name != ?
+          AND pools LIKE ? ORDER BY last_seen DESC LIMIT 1`,
+        [leadRole, box, `%"${pool}"%`],
+      );
+      if (lead) return lead.name;
+    }
+  }
+  return null;
+}
+
 export function wakeBoxStats(db: MeshDb): WakeBoxStat[] {
   return db.conn
     .all<{ box: string; unread: number; wakeable: number; subject: string }>(

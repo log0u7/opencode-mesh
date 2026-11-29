@@ -169,7 +169,7 @@ describe("createExecutionTracker (the host's real session-status events)", () =>
     try {
       const { db, prompt, prompts, sessionKnown } = setup(["s1"]);
       registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-      registerMailbox(db, { name: "orq", session_id: "s-orq", now: 1000 });
+      registerMailbox(db, { name: "orq", session_id: "s-orq", role: "lead", now: 1000 });
       // An OVERSIZED body: the compact path keeps the mail UNREAD — the
       // content path would consume it and there would be nothing to starve.
       deliverMessage(db, {
@@ -185,6 +185,7 @@ describe("createExecutionTracker (the host's real session-status events)", () =>
         sessionKnown,
         intervalMs: 100,
         fatigueTtlMs: 150,
+        escalateRole: "lead",
       });
       // The reminders widen (base, 2x, 4x, 8x): the 5-flash sequence
       // exhausts at ~2.4s (150+300+600+1200), the box never drains.
@@ -1070,7 +1071,7 @@ describe("the active escalation (0.30.0)", () => {
     try {
       const { db, prompt, sessionKnown } = setup(["s1"]);
       registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-      registerMailbox(db, { name: "orq", session_id: "s-orq", now: 1000 });
+      registerMailbox(db, { name: "orq", session_id: "s-orq", role: "lead", now: 1000 });
       // OVERSIZED: the compact path keeps the mail unread — the starvation
       // the escalation exercises cannot happen on a consumed (content) mail.
       deliverMessage(db, {
@@ -1085,6 +1086,7 @@ describe("the active escalation (0.30.0)", () => {
         prompt,
         sessionKnown,
         sessionRunning: () => false,
+        escalateRole: "lead",
         // One minute per tick: the mute cycles (minutes) advance in a few
         // dozen ticks instead of tens of thousands.
         intervalMs: 60_000,
@@ -1537,7 +1539,7 @@ describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-
       prompts.push({ sessionID, text });
     });
     registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", role: "lead", now: 1000 });
     // The rows past the cap: the escalation condition.
     for (let i = 0; i < 6; i++) {
       deliverMessage(db, {
@@ -1553,6 +1555,7 @@ describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-
       db,
       prompt,
       sessionKnown: () => true,
+      escalateRole: "lead",
       intervalMs: 10,
       cooldownMs: 5000,
     });
@@ -1592,7 +1595,7 @@ describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-
       prompts.push({ sessionID, text });
     });
     registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", role: "lead", now: 1000 });
     for (let i = 0; i < 6; i++) {
       deliverMessage(db, {
         from: "n",
@@ -1607,6 +1610,7 @@ describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-
       db,
       prompt,
       sessionKnown: () => true,
+      escalateRole: "lead",
       intervalMs: 10,
       cooldownMs: 5000,
     });
@@ -1714,7 +1718,7 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
       prompts.push({ sessionID, text });
     });
     registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
-    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", role: "lead", now: 1000 });
     for (let i = 0; i < 6; i++) {
       deliverMessage(db, {
         from: "n",
@@ -1729,6 +1733,7 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
       db,
       prompt,
       sessionKnown: () => true,
+      escalateRole: "lead",
       intervalMs: 10,
       cooldownMs: 5000,
     });
@@ -1736,6 +1741,7 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
       db,
       prompt,
       sessionKnown: () => true,
+      escalateRole: "lead",
       intervalMs: 10,
       cooldownMs: 5000,
     });
@@ -1761,7 +1767,7 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
         prompts.push({ sessionID, text });
       });
       registerMailbox(connA, { name: "a", session_id: "s1", now: 1000 });
-      registerMailbox(connA, { name: "orq", session_id: "s2", now: 1000 });
+      registerMailbox(connA, { name: "orq", session_id: "s2", role: "lead", now: 1000 });
       for (let i = 0; i < 6; i++) {
         deliverMessage(connA, {
           from: "n",
@@ -1778,6 +1784,7 @@ describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE a
         db: connB,
         prompt,
         sessionKnown: () => true,
+        escalateRole: "lead",
         intervalMs: 10,
         cooldownMs: 5000,
       });

@@ -4,6 +4,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { pid } from "node:process";
 
 import type { MeshDb } from "./db.js";
+import type { Mailbox } from "./mail.js";
 import { openSqlite } from "./sqlite.js";
 import {
   claimFlashWithContent,
@@ -51,6 +52,7 @@ const RUNNING_END = new Set([
 export function createExecutionTracker(backing = new Set<string>()) {
   const reverting = new Set<string>();
   const revertingSince = new Map<string, number>();
+  const revertCleared: Array<(sessionID: string) => void> = [];
   return {
     /** Feed every host event; unknown shapes are ignored. */
     observe(event: HostEvent): void {
@@ -68,6 +70,7 @@ export function createExecutionTracker(backing = new Set<string>()) {
       if (type === "session.revert.cleared" || type === "session.revert.committed") {
         reverting.delete(sessionID);
         revertingSince.delete(sessionID);
+        for (const cb of revertCleared) cb(sessionID);
         return;
       }
       const statusType = event.data?.status?.type ?? event.properties?.status?.type;
@@ -84,6 +87,20 @@ export function createExecutionTracker(backing = new Set<string>()) {
     /** A revert staged = the synthetic prompts will not execute. */
     isReverting(sessionID: string): boolean {
       return reverting.has(sessionID);
+    },
+    /** The transition callbacks (0.34.8: the plugin wires the nudge on the
+     * resume - the commit/clear must not wait the next interval tick). */
+    onCleared(callback: (sessionID: string) => void): void {
+      revertCleared.push(callback);
+    },
+    /** The marked sessions (the truth-check watcher reads them every 60s). */
+    revertingSessions(): Array<string> {
+      return [...reverting];
+    },
+    /** Un-hold NOW (the truth check: the stream lied or the session died). */
+    unstageRevert(sessionID: string): void {
+      reverting.delete(sessionID);
+      revertingSince.delete(sessionID);
     },
     /** The safety valve (0.34.9): a revert staged and never committed =
      * the gate mute forever. The reaper un-holds the claim. */
@@ -149,8 +166,18 @@ export type WakeOptions = {
    * Default 24h, 0 = no reaper. */
   revertingTtlMs?: number;
   /** The escalation target mailbox (the box starved through
-   * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default "orq". */
+   * ESCALATE_AFTER_MUTE_CYCLES alerts it). Default: DISABLED (unset = no
+   * escalation claim, no write, no warn). */
+  /** The escalation target ROLE (0.34.9, default "lead"): the LOCAL mailbox
+   * with this role receives the starvation alert, several -> the most recent
+   * last_seen. "" = the escalation disabled entirely. */
+  escalateRole?: string;
+  /** DEPRECATED (0.34.9): the explicit target NAME override. Removed in the
+   * next release - warn once at load if set. */
   escalateTo?: string;
+  /** The mailbox role of the TEAM LEAD fallback (0.34.9, default "lead", the
+   * PLAYBOOK l.135): the lead of the starved box's primary_pool. */
+  leadRole?: string;
   /** Inject a notification into a session (the refonte2-C4: ctx.session
    * .synthetic when the host supports it — a synthetic message, not a user
    * one; the fallback prompt otherwise). The third argument is a generated
@@ -252,6 +279,53 @@ export const ESCALATE_AFTER_MUTE_CYCLES = 3;
  * exists on this node) — the human-chaired loop then decides. ONE alert per
  * starvation period (the flag clears on the first drain); the wake itself
  * never re-prompts the starved box faster than its backoff. */
+/** The escalation target resolution (0.34.9, the PO audit point 5): resolve
+ * by ROLE, in order — a) a LOCAL mailbox whose role is `escalateRole` (the
+ * most recent last_seen wins), b) else the TEAM LEAD: a LOCAL mailbox whose
+ * role is `leadRole` and that is a member of the starved box's primary_pool
+ * (a NULL primary_pool falls back to any pool of the starved box), c) else
+ * null (the caller warns ONCE per box, ZERO DB write). The self-guard rides
+ * at every step: a starving lead escalates to the orchestrator, never to
+ * itself. LOCAL mailboxes only (node_id IS NULL, the v1 scope). */
+export function resolveEscalationTarget(
+  db: MeshDb,
+  box: string,
+  opts: { escalateRole?: string; leadRole?: string },
+): Mailbox | null {
+  const escalateRole = opts.escalateRole === undefined ? "orchestrator" : opts.escalateRole;
+  const leadRole = opts.leadRole === undefined ? "lead" : opts.leadRole;
+  // a) The orchestrator role, most recent last_seen (the self-guard: the
+  // starved box never escalates to itself).
+  if (escalateRole.length > 0) {
+    const row = db.conn.get<Mailbox>(
+      "SELECT * FROM mailboxes WHERE node_id IS NULL AND role = ? AND name != ? ORDER BY last_seen DESC LIMIT 1",
+      [escalateRole, box],
+    );
+    if (row) return row;
+  }
+  // b) The lead of the starved box's primary pool (a NULL primary_pool
+  // falls back to any pool of the starved box).
+  const starved = db.conn.get<{ primary_pool: string | null; pools: string }>(
+    "SELECT primary_pool, pools FROM mailboxes WHERE name = ?",
+    [box],
+  );
+  if (leadRole.length > 0 && starved) {
+    const pools: Array<string> = [];
+    if (starved.primary_pool) pools.push(starved.primary_pool);
+    for (const p of JSON.parse(starved.pools || "[]") as Array<string>) {
+      if (!pools.includes(p)) pools.push(p);
+    }
+    for (const pool of pools) {
+      const lead = db.conn.get<Mailbox>(
+        "SELECT * FROM mailboxes WHERE node_id IS NULL AND role = ? AND name != ? AND pools LIKE ? ORDER BY last_seen DESC LIMIT 1",
+        [leadRole, box, `%"${pool}"%`],
+      );
+      if (lead) return lead;
+    }
+  }
+  return null;
+}
+
 export function escalateBox(
   db: MeshDb,
   escalateTo: string,
@@ -300,10 +374,12 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
   // Token economy (0.16.0): pool broadcasts never wake by default; since
   // 0.17.0 the sender can flag one deliberate broadcast wake:true.
   const wakePools = options.wakePools ?? false;
-  const escalateTo = options.escalateTo ?? "orq";
+  const escalateRole = options.escalateRole ?? ""; // unset = NO escalation
+  const escalateEnabled = escalateRole.length > 0;
   const lastUnread = new Map<string, number>();
   const escalated = new Map<string, number>();
   const revertingWarned = new Set<string>();
+  const escalateWarnedOnce = new Map<string, boolean>();
   // Collapse gate (0.28.0): at most ONE wake prompt in flight per session.
   // The host queue delivers one queued item per idle cycle: a second queued
   // prompt fires later with its count and subject already stale — the
@@ -413,6 +489,35 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           continue;
         }
         revertingWarned.delete(box.name);
+        // The escalation guards BEFORE the atomic claim (0.34.8 review, the
+        // PO brief): a refusal used to UN-MARK the claim -> the WAL write ->
+        // fs.watch -> tick -> claim -> refusal -> un-mark... ~1 iteration/ms
+        // measured (the hot loop that starved the event loop). ZERO writes
+        // on the refused path. Disabled (the escalateRole unset) = NO
+        // escalation block - the claim runs direct (the mail wakes normally,
+        // no starvation alert).
+        let escalateTargetName: string | null = null;
+        if (escalateEnabled) {
+          // The self-guard BY ROLE: a box never escalates to ITSELF.
+          if (escalateRole === (box.role ?? "")) continue;
+          const resolved = resolveEscalationTarget(options.db, box.name, {
+            ...(options.escalateRole !== undefined ? { escalateRole: options.escalateRole } : {}),
+            ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
+          });
+          if (!resolved) {
+            // No target (c): the warn ONCE per box (the in-memory set, cleared
+            // on the drain), ZERO DB write - the fs.watch loop cannot spin.
+            if (!escalateWarnedOnce.get(box.name)) {
+              escalateWarnedOnce.set(box.name, true);
+              pluginWarn(
+                storeLogDir(options.db.path),
+                `escalation skipped: no '${options.escalateRole ?? "orchestrator"}' or '${options.leadRole ?? "lead"}' mailbox for the box '${box.name}' — it stays starved silently`,
+              );
+            }
+            continue;
+          }
+          escalateTargetName = resolved.name;
+        }
         // The single-flight claim (0.32.0): the flash is DB-arbitrated across
         // every instance and process sharing the store. 0 claimed = someone
         // else announced these rows, nothing fresh, OR the rows are past the
@@ -429,7 +534,8 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           // The ATOMIC escalation (0.34.8 round 2, the PO audit): the UPDATE
           // claims the deliveries (the escalated_at set), the alert fires
           // ONLY if the claim won (changes > 0) - two concurrent instances
-          // can never both alert (the single-flight in SQL).
+          // can never both alert (the single-flight in SQL). The refusal is
+          // impossible past this point: the guards ran BEFORE the claim.
           const claimed = options.db.conn.run(
             `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
             [now, box.name, FATIGUE_MAX_FLASHES + 1],
@@ -440,23 +546,16 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
                 WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
               [box.name, FATIGUE_MAX_FLASHES + 1],
             )?.n;
-            const alerted = escalateBox(
+            escalateBox(
               options.db,
-              escalateTo,
+              // The resolved target: the role resolver when enabled, the
+              // deprecated escalateTo override otherwise.
+              escalateTargetName ?? options.escalateTo ?? "",
               box.name,
               starved ?? 0,
               stat.subject,
               escalated,
             );
-            if (!alerted) {
-              // The escalation was refused (late-registered orq, the self-wake
-              // guard): un-mark the claim so the NEXT cycle boundary retries -
-              // the flag must not swallow the alert forever.
-              options.db.conn.run(
-                `UPDATE deliveries SET escalated_at = NULL WHERE to_box = ? AND escalated_at IS NOT NULL`,
-                [box.name],
-              );
-            }
           }
           continue;
         }

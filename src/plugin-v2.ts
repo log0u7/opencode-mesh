@@ -50,6 +50,7 @@ import { ackEvent, openPeerStream } from "./lib/stream.js";
 import { startWakeLoop, createExecutionTracker, type HostEvent } from "./lib/wake.js";
 import { startSessionLister } from "./lib/sessions.js";
 import { MESH_GUIDANCE } from "./lib/guidance.js";
+import { pluginWarn, storeLogDir } from "./lib/plugin-log.js";
 import { MeshRpc, snapshotFromMesh } from "./rpc.js";
 import { buildToolSpecs, WORKER_TOOL_BLOCKLIST, type ToolSpec } from "./tools.js";
 import { defaultDataDir, parseOptions, addressingOptions, type PluginOptions } from "./options.js";
@@ -220,16 +221,66 @@ export const MeshV2 = Plugin.define({
       );
     }
 
-    // The revert reaper (0.34.9): a revert staged and never committed =
-    // the gate mute forever. The timer un-holds past the TTL (the
-    // operator's safety valve; default 24h, 0 = disabled).
-    const revertingTtlMs = options.revertingTtlMs ?? 24 * 3600_000;
-    let revertReaper: ReturnType<typeof setInterval> | undefined;
-    if (revertingTtlMs > 0) {
-      revertReaper = setInterval(() => {
-        executions.reapReverting(Date.now(), revertingTtlMs);
+    // The revert watcher (0.34.8 round 3, the PO audit): a staged revert
+    // = the synthetic prompts ADMITTED but never EXECUTED. The truth check:
+    // every 60s the marked sessions are re-verified against the HOST
+    // (ctx.session.get(id).revert) - the stream can lie, the field cannot.
+    // Past the operator alert threshold (6h): ONE fyi alert (never a wake -
+    // the brainforge incident: the operator missed the cause for 43h).
+    const revertAlertThresholdMs = 6 * 3600_000;
+    const escalateTo = options.escalateTo;
+    const escalateConfigured = typeof escalateTo === "string" && escalateTo.length > 0;
+    let revertWatcher: ReturnType<typeof setInterval> | undefined;
+    const alertRevertPending = new Set<string>(); // once per pause
+    if (typeof ctx.session.get === "function") {
+      revertWatcher = setInterval(() => {
+        for (const sessionID of executions.revertingSessions()) {
+          void ctx.session
+            .get({ sessionID })
+            .then((info: { revert?: unknown } | null | undefined) => {
+              const stillStaged = info?.revert !== undefined && info?.revert !== null;
+              if (!stillStaged) {
+                // The stream lied (stale): un-hold NOW.
+                executions.unstageRevert(sessionID);
+                alertRevertPending.delete(sessionID);
+                return;
+              }
+              const since = executions.revertingSince(sessionID);
+              const heldMs = since === undefined ? 0 : Date.now() - since;
+              if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(sessionID)) {
+                alertRevertPending.add(sessionID);
+                const age = Math.round(heldMs / 3600_000);
+                if (!escalateConfigured) {
+                  // escalateTo unset (0.34.9): the plugin.log line ONLY (the
+                  // opt-in rule - no mail, no channel guesswork).
+                  pluginWarn(
+                    storeLogDir(db.path),
+                    `revert staged ${age}h on session ${sessionID.slice(0, 8)} - wake BLOCKED (set escalateTo to alert the lead)`,
+                  );
+                  return;
+                }
+                // kind fyi (the 0.34.8 rule): the alert NEVER prompts the
+                // BLOCKED session (admitted, never executed, replayed on
+                // commit = the token burn) - it rides to the lead's box.
+                deliverMessage(db, {
+                  from: "mesh-wake",
+                  to_box: escalateTo!,
+                  subject: `alert: revert staged ${age}h on session ${sessionID.slice(0, 8)}`,
+                  body:
+                    `Session ${sessionID.slice(0, 8)} has a STAGED revert - every mesh-mail ` +
+                    `is admitted but never executes. Commit or clear the revert to un-hold the wake.`,
+                  kind: "fyi",
+                });
+              }
+            })
+            .catch(() => {
+              // The session is gone (dead): un-hold, nothing to wait for.
+              executions.unstageRevert(sessionID);
+              alertRevertPending.delete(sessionID);
+            });
+        }
       }, 60_000);
-      if (typeof revertReaper.unref === "function") revertReaper.unref();
+      if (typeof revertWatcher.unref === "function") revertWatcher.unref();
     }
 
     let advertiseHandle: AdvertiseHandle | null = null;
@@ -293,26 +344,42 @@ export const MeshV2 = Plugin.define({
     // Session records outlive their process — ctx.session.get would call a
     // dead pre-restart session "alive".
     const sessionsSeen = new Set<string>();
+    // The dispose flag (hoisted for the trackExecutions loop - the TDZ: the
+    // loop reads it before the 771 declaration otherwise).
+    let disposed = false;
     const executions = createExecutionTracker(running);
     const trackExecutions = async () => {
-      // The re-subscribe loop (0.34.9, the PO audit): a stream DEATH (the
-      // catch) used to end the tracking FOREVER - the revert gate went
-      // mute silently. The retry with backoff keeps the tracker alive.
+      // The re-subscribe loop (0.34.9 round 2, the PO audit): a stream DEATH
+      // (the catch) or a FINISHED stream (the iteration ends - the shutdown
+      // path) must not end the tracking forever. On every resume the
+      // `running` set is RESET and re-synced from the real session statuses
+      // (the events lost during the outage = a "running" permanent - the
+      // silent brainforge). The loop stops on dispose.
       let backoff = 1_000;
       for (;;) {
+        if (disposed) return;
         try {
           for await (const event of ctx.event.subscribe()) {
             executions.observe(event as HostEvent);
             backoff = 1_000; // a live stream resets the backoff
           }
-        } catch {
-          // The stream died: retry, the backoff doubles (capped 60s).
-          console.warn(
-            `[opencode-mesh] execution event stream died - re-subscribing in ${backoff / 1000}s`,
+        } catch (error) {
+          // The stream died (an error): the retry, the backoff doubles
+          // (capped 60s). The warn rides the plugin log (under serve the
+          // console is /dev/null).
+          pluginWarn(
+            storeLogDir(db.path),
+            `execution event stream died - re-subscribing in ${backoff / 1000}s: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
           );
-          await new Promise((r) => setTimeout(r, backoff));
-          backoff = Math.min(backoff * 2, 60_000);
         }
+        await new Promise((r) => setTimeout(r, backoff));
+        backoff = Math.min(backoff * 2, 60_000);
+        // The resync (the events lost during the outage are never replayed):
+        // running.clear() - the NEXT session.status/busy re-fills it, and a
+        // mid-run session re-signals busy within its next step boundary.
+        running.clear();
       }
     };
     void trackExecutions();
@@ -553,6 +620,11 @@ export const MeshV2 = Plugin.define({
       },
     });
 
+    // The revert commit/clear nudges the loop (0.34.8: the resumed claim
+    // does not wait the next interval tick - the e2e 1b asserts the run
+    // starts < 2s after the commit).
+    executions.onCleared(() => wake.nudge());
+
     // Standing anti-narration directive in every session's system prompt: the
     // v2 session context hook is the supported injection point (the context's
     // `system` parts are mutable). Disposed with the plugin so a hot-swapped
@@ -699,7 +771,6 @@ export const MeshV2 = Plugin.define({
 
     // Idempotent: a double dispose (host hot-swap racing a manual cleanup)
     // must not double-close the database or re-clear cleared timers.
-    let disposed = false;
     const cleanup = async () => {
       if (disposed) return;
       disposed = true;
