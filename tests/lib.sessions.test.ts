@@ -107,3 +107,74 @@ describe("session lister", () => {
     expect(list.mock.calls.length).toBe(after);
   });
 });
+
+describe("the reverting rebuild (0.34.9 round 12, the stale-entry fix)", () => {
+  it("(1) a reverting session archived on the next refresh -> isReverting false", async () => {
+    vi.useFakeTimers();
+    try {
+      type Row = { id: string; revert?: { to: number }; time?: { archived: number } };
+      const list = vi.fn<(input: { cursor?: string }) => Promise<{ data: Row[] }>>(async () => ({
+        data: [{ id: "s1", revert: { to: 3 } }, { id: "s2" }],
+      }));
+      const lister = startSessionLister({ list, intervalMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(10); // the boot refresh
+      expect(lister.isReverting("s1")).toBe(true);
+      (list as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+        data: [{ id: "s1", time: { archived: 123 } }, { id: "s2" }],
+      }));
+      await vi.advanceTimersByTimeAsync(10_000); // the next refresh
+      expect(lister.isReverting("s1")).toBe(false); // the archived entry dropped
+      lister.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("(2) a reverting session gone from session.list -> isReverting false", async () => {
+    vi.useFakeTimers();
+    try {
+      type Row = { id: string; revert?: { to: number } };
+      const list = vi.fn<(input: { cursor?: string }) => Promise<{ data: Row[] }>>(async () => ({
+        data: [{ id: "s1", revert: { to: 3 } }],
+      }));
+      const lister = startSessionLister({ list, intervalMs: 10_000 });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(lister.isReverting("s1")).toBe(true);
+      list.mockImplementation(async () => ({ data: [{ id: "s2" }] }));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(lister.isReverting("s1")).toBe(false); // the deleted session dropped
+      expect(lister.isReverting("s2")).toBe(false);
+      lister.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("(3) session.list throws on page 2 -> the previous reverting set unchanged", async () => {
+    vi.useFakeTimers();
+    try {
+      const errors: unknown[] = [];
+      const list = vi.fn(async (input: { cursor?: string }) => {
+        if (input.cursor === undefined) {
+          return {
+            data: [{ id: "s1", revert: { to: 3 } }],
+            cursor: { next: "page-2" },
+          };
+        }
+        throw new Error("page-2 boom");
+      });
+      const lister = startSessionLister({
+        list,
+        intervalMs: 10_000,
+        onError: (e) => errors.push(e),
+      });
+      await vi.advanceTimersByTimeAsync(10); // the boot refresh throws on page 2
+      expect(errors).toHaveLength(1);
+      // The rebuild never ran: the set = the PREVIOUS value (empty at boot).
+      expect(lister.isReverting("s1")).toBe(false);
+      lister.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
