@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { openMeshDb } from "../src/lib/db.js";
 import {
+  inboxRows,
   ackInbox,
   claimFlash,
   claimFlashWithContent,
@@ -1637,6 +1638,36 @@ describe("the flash inline = delivered, NOT read (0.34.8)", () => {
     expect(
       db.conn.get<{ status: string }>("SELECT status FROM deliveries WHERE to_box = 'a'")?.status,
     ).toBe("read");
+    db.close();
+  });
+});
+
+describe("the REAL drain after the flash-consume (0.34.8, the reviewer's blocker)", () => {
+  it("the flash-consumed batch is VISIBLE to the real deliveryRows and ackable by the drain", () => {
+    const db = openMeshDb(":memory:");
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, { from: "n", to_box: "a", subject: "s1", body: "body", created_at: 1000 });
+    const res = claimFlashWithContent(db, "a", Date.now(), 10 * 60 * 1000, 600);
+    expect(res.claimed).toBe(1);
+    // The tier = delivered (NOT read).
+    const st = db.conn.get<{ status: string }>(
+      "SELECT status FROM deliveries WHERE to_box = 'a'",
+    )?.status;
+    expect(st).toBe("delivered");
+    // The REAL drain: the inboxRows (the deliveryRows query - the reviewer's
+    // repro: inboxRead = [] after flash-consume on main).
+    const rows = inboxRows(db, "s1");
+    expect(rows).toHaveLength(1); // VISIBLE (the delivered tier)
+    // The ack completes the read.
+    ackInbox(
+      db,
+      rows.map((r) => r.delivery_id),
+    );
+    expect(
+      db.conn.get<{ status: string }>("SELECT status FROM deliveries WHERE to_box = 'a'")?.status,
+    ).toBe("read");
+    // The count after the drain: 0 (the mail read).
+    expect(unreadBoxCount(db, "a")).toBe(0);
     db.close();
   });
 });

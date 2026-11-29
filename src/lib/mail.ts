@@ -455,7 +455,7 @@ function deliveryRows(db: MeshDb, box: string): InboxRow[] {
               m.subject AS m_subject, m.body AS m_body, m.reply_to AS m_reply_to,
               m.created_at AS m_created
        FROM deliveries d JOIN messages m ON m.id = d.message_id
-       WHERE d.to_box = ? AND d.status = 'unread'
+       WHERE d.to_box = ? AND d.status IN ('unread', 'delivered')
        ORDER BY d.created_at ASC`,
       [box],
     )
@@ -526,13 +526,19 @@ export function firstReply(db: MeshDb, reply_to: string, session_id: string): In
 export function ackInbox(db: MeshDb, delivery_ids: string[]): void {
   for (const id of delivery_ids) {
     if (id.length === 0) continue;
-    db.conn.run("UPDATE deliveries SET status = 'read' WHERE id = ?", [id]);
+    db.conn.run(
+      "UPDATE deliveries SET status = 'read' WHERE id IN (SELECT id FROM deliveries WHERE id = ? AND status IN ('unread', 'delivered'))",
+      [id],
+    );
   }
 }
 
 export function ackReply(db: MeshDb, row: InboxRow): void {
   if (row.delivery_id.length > 0) {
-    db.conn.run("UPDATE deliveries SET status = 'read' WHERE id = ?", [row.delivery_id]);
+    db.conn.run(
+      "UPDATE deliveries SET status = 'read' WHERE id = ? AND status IN ('unread', 'delivered')",
+      [row.delivery_id],
+    );
   } else {
     db.conn.run("UPDATE messages SET status = 'read' WHERE id = ?", [row.id]);
   }
@@ -997,7 +1003,7 @@ export function claimFlash(
 ): { claimed: number; at: number } {
   const res = db.conn.run(
     `UPDATE deliveries SET flashed_at = ?
-     WHERE to_box = ? AND status = 'unread'
+     WHERE to_box = ? AND status IN ('unread', 'delivered')
        AND (flashed_at IS NULL OR flashed_at <= ?)`,
     [now, box, now - staleAfterMs],
   );
@@ -1131,7 +1137,7 @@ export function markTaskDeliveriesRead(db: MeshDb, boxes: string[], rows: TaskRo
   const boxPlaceholders = boxes.map(() => "?").join(",");
   const res = db.conn.run(
     `UPDATE deliveries SET status = 'read'
-      WHERE status = 'unread' AND to_box IN (${boxPlaceholders})
+      WHERE status IN ('unread', 'delivered') AND to_box IN (${boxPlaceholders})
         AND task_id IN (${placeholders})`,
     [...boxes, ...list],
   );
