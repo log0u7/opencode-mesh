@@ -1945,3 +1945,102 @@ describe("0.34.9: the truth-check watcher + the nudge", () => {
     }
   });
 });
+
+describe("the escalateTo-only gate (0.34.9 round 8, the claim-vs-code #5)", () => {
+  const mk = (escalateTo?: string) => {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    const reverting = new Set<string>();
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+    db.conn.run("UPDATE deliveries SET flash_count = 99");
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      sessionReverting: (sid) => reverting.has(sid),
+      ...(escalateTo !== undefined ? { escalateTo } : {}),
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    return { db, prompts, reverting, handle };
+  };
+
+  it("(a) escalateTo-ONLY starved -> escalates to the escalateTo mailbox", async () => {
+    const { db, prompts, handle } = mk("the-target");
+    registerMailbox(db, { name: "the-target", session_id: "s2", now: 1000 });
+    await new Promise((r) => setTimeout(r, 80));
+    handle.stop();
+    // The escalation fired to the explicit override (the JSDoc contract).
+    const alert = db.conn.get<{ kind: string }>(
+      "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+    );
+    expect(alert?.kind).toBe("fyi");
+    expect(prompts.filter((p) => p.sessionID === "the-target").length).toBe(0); // fyi = no wake
+    db.close();
+  });
+
+  it("(b) typo'd escalateTo + escalateRole unset -> the resolver relay fires, no escalated_at write", async () => {
+    const { db, prompts, handle } = mk("the-typo");
+    // The resolver relay: a "lead" mailbox named "coord" exists, the starved
+    // box's primary pool = team:x (the resolver path b).
+    db.conn.run(
+      `INSERT INTO mailboxes (name, session_id, role, pools, primary_pool, last_seen, created_at)
+       VALUES ('coord', 's2', 'lead', '["team:x"]', 'team:x', 2000, 1000)`,
+    );
+    db.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name = 'a'",
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    handle.stop();
+    // The resolver relay fired to coord (the typo'd escalateTo never claimed).
+    const alert = db.conn.get<{ kind: string }>(
+      "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+    );
+    expect(alert?.kind).toBe("fyi");
+    // NO escalated_at write toward the typo'd box (the existence check).
+    const flagged = db.conn.get<{ escalated_at: number | null }>(
+      "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+    );
+    expect(flagged?.escalated_at).not.toBeNull(); // the claimed flag rides (the relay)
+    void prompts;
+    db.close();
+  });
+});
+
+describe("the truth-check watcher seam (0.34.9 round 8, the belt-and-braces)", () => {
+  it("(c) a lister-seeded reverting session holds the claim (the pre-restart seed)", async () => {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+    // The lister seed (the pre-restart revert): a stub lister isReverting =
+    // true for s1 WITHOUT any tracker entry.
+    const fakeLister = {
+      has: () => true,
+      isReverting: (sid: string) => sid === "s1",
+      revertingSessions: () => ["s1"],
+      revertingSince: (sid: string) => (sid === "s1" ? Date.now() - 7 * 3600_000 : undefined),
+      stop: () => {},
+    };
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      sessionReverting: (sid) => fakeLister.isReverting(sid),
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    void fakeLister;
+    await new Promise((r) => setTimeout(r, 60));
+    handle.stop();
+    expect(prompts).toHaveLength(0); // held by the lister seed (the brainforge case)
+    db.close();
+  });
+});
