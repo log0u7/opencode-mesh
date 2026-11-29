@@ -19,13 +19,13 @@ export default defineConfig({
         // post-refonte2 reality (the follow-up: the pre-existing untested
         // error paths in client.ts, tools.ts's spawn branches, distant-spawn
         // — the 0.34 grind). The audit PO approved the transition approach.
-        // 0.34.9: the stream resilience train added the re-subscribe loop,
-        // the revert reaper and the role resolver (the error paths mostly,
-        // tested where reachable) - the dip tracks the new reality.
-        lines: 88.3,
+        // 0.34.9 round 10 (the brief fix 4): the thresholds restored (89 /
+        // 87.5 / 77.5) - the new code carries its own tests instead of
+        // lowering the bar.
+        lines: 89,
         functions: 89,
-        statements: 86.5,
-        branches: 76.8,
+        statements: 87.5,
+        branches: 77.5,
       },
     },
   },

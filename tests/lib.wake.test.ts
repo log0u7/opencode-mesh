@@ -2052,3 +2052,182 @@ describe("the truth-check watcher seam (0.34.9 round 8, the belt-and-braces)", (
     db.close();
   });
 });
+
+describe("0.34.9 round 10: the pre-boot revert age survives the refreshes + the escalation default ON", () => {
+  it("the refresh does NOT re-stamp revertingSince: the pre-boot revert age survives 3 refreshes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { startSessionLister } = await import("../src/lib/sessions.js");
+      let refreshes = 0;
+      const fakeLister = {
+        list: async () => {
+          refreshes += 1;
+          return {
+            data: [{ id: "s-stale", revert: { to: 3 } }], // a staged revert, PRE-boot
+          };
+        },
+        onError: () => {},
+      };
+      const lister = startSessionLister({
+        ...(fakeLister as unknown as Parameters<typeof startSessionLister>[0]),
+        intervalMs: 10_000,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      const age1 = lister.revertingSince?.("s-stale");
+      expect(age1).toBeDefined();
+      expect(refreshes).toBe(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(refreshes).toBeGreaterThanOrEqual(3);
+      // RED on the round-9 code: the re-stamp reset the age on every refresh.
+      const age4 = lister.revertingSince?.("s-stale");
+      expect(age4).toBe(age1); // the age SURVIVED (the brainforge case)
+      lister.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  // The spec harness (0.34.9 round 10, the brief fix 2): NO escalateRole
+  // option in ANY test - unset = the DEFAULT "orchestrator". Fixtures follow
+  // the brief: "coord" (role "orchestrator"), "tl" (role "lead"). The starved
+  // box "a" holds one OVERSIZED delivery (flash_count 99): the starvation
+  // branch (unread > 0, no wake possible) is entered on the first tick.
+  const specHarness = (escalateRole?: string) => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), "wake-spec-"));
+    const db = openMeshDb(join(dir, "mesh.db"));
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    db.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name = 'a'",
+    );
+    deliverMessage(db, {
+      from: "n",
+      to_box: "a",
+      subject: "s",
+      body: "x".repeat(700),
+      created_at: 1000,
+    });
+    db.conn.run("UPDATE deliveries SET flash_count = 99");
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+      ...(escalateRole !== undefined ? { escalateRole } : {}),
+    });
+    return { dir, db, prompts, prompt, handle };
+  };
+
+  const alertRow = (db: ReturnType<typeof openMeshDb>) =>
+    db.conn.get<{ kind: string; to_box: string }>(
+      "SELECT m.kind AS kind, d.to_box AS to_box FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.subject LIKE '%never drains%'",
+    );
+
+  it("(i) an orchestrator box present -> the alert lands in its box (NO escalateRole option)", async () => {
+    const { dir, db, prompts, handle } = specHarness();
+    registerMailbox(db, { name: "coord", session_id: "s2", role: "orchestrator", now: 2000 });
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      handle.stop();
+      const alert = alertRow(db);
+      expect(alert?.kind).toBe("fyi");
+      expect(alert?.to_box).toBe("coord");
+      // The claim rode the starvation branch: no flash burned for the
+      // starved box, the fyi never wakes anyone.
+      expect(prompts).toHaveLength(0);
+      const flagged = db.conn.get<{ escalated_at: number | null }>(
+        "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+      );
+      expect(flagged?.escalated_at).not.toBeNull();
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(ii) no orchestrator, a lead in the starved box's primary pool -> the lead", async () => {
+    const { dir, db, handle } = specHarness();
+    registerMailbox(db, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    db.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name = 'tl'",
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      handle.stop();
+      const alert = alertRow(db);
+      expect(alert?.kind).toBe("fyi");
+      expect(alert?.to_box).toBe("tl");
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(iii) no orchestrator, a lead only in ANOTHER pool -> 1 log line, no write, the starved box still flashes", async () => {
+    const { dir, db, prompts, handle } = specHarness();
+    registerMailbox(db, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    db.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:other', pools = '[\"team:other\"]' WHERE name = 'tl'",
+    );
+    try {
+      // Tick 1: the escalation SKIPPED - ONE plugin.log line, ZERO DB write.
+      await vi.advanceTimersByTimeAsync(50);
+      const log = readFileSync(join(dir, "plugin.log"), "utf8");
+      expect(log).toContain("escalation skipped");
+      const flagged = db.conn.get<{ escalated_at: number | null }>(
+        "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+      );
+      expect(flagged?.escalated_at).toBeNull();
+      // Tick 2: NEW fresh mail -> the box still gets its NORMAL flash (the
+      // skipped escalation never blocks the plain wake flow - the hot-loop
+      // regression guard: the skip wrote nothing, the claim stays clean).
+      deliverMessage(db, { from: "n", to_box: "a", subject: "fresh", body: "b", created_at: 2000 });
+      await vi.advanceTimersByTimeAsync(50);
+      handle.stop();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.sessionID).toBe("s1");
+      expect(prompts[0]?.text).toContain("fresh");
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("(iv) escalateRole: '' -> no alert, no write, no log line (the ONLY disable)", async () => {
+    const { dir, db, prompts, handle } = specHarness("");
+    try {
+      await vi.advanceTimersByTimeAsync(50);
+      handle.stop();
+      expect(alertRow(db)).toBeNull();
+      const flagged = db.conn.get<{ escalated_at: number | null }>(
+        "SELECT escalated_at FROM deliveries WHERE to_box = 'a' LIMIT 1",
+      );
+      expect(flagged?.escalated_at).toBeNull();
+      const log = existsSync(join(dir, "plugin.log"))
+        ? readFileSync(join(dir, "plugin.log"), "utf8")
+        : "";
+      expect(log).not.toContain("escalation skipped");
+      // Zero escalation output at all: the flash for the starved box is the
+      // only thing that could have fired (prompts may hold it or not - the
+      // assert pins the ABSENCE of the escalation, not the flash).
+      expect(prompts.every((p) => !p.text.includes("never drains"))).toBe(true);
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

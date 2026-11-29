@@ -11,6 +11,7 @@ import {
   listMailboxes,
   mailboxByBindKey,
   mailboxByName,
+  mailboxBySession,
   mailboxesBySession,
   boardGet,
   listLocalOnlyMailboxes,
@@ -47,7 +48,14 @@ import {
   type OutboxPayload,
 } from "./lib/outbox.js";
 import { ackEvent, openPeerStream } from "./lib/stream.js";
-import { startWakeLoop, createExecutionTracker, type HostEvent } from "./lib/wake.js";
+import {
+  DEFAULT_ESCALATE_ROLE,
+  DEFAULT_LEAD_ROLE,
+  startWakeLoop,
+  createExecutionTracker,
+  resolveEscalationTarget,
+  type HostEvent,
+} from "./lib/wake.js";
 import { startSessionLister } from "./lib/sessions.js";
 import { MESH_GUIDANCE } from "./lib/guidance.js";
 import { pluginWarn, storeLogDir } from "./lib/plugin-log.js";
@@ -243,9 +251,6 @@ export const MeshV2 = Plugin.define({
         // The UNION (0.34.9 round 7, the PO audit point b): the tracker
         // sessions (the stream events) AND the lister seeds (a revert staged
         // PRE-restart - the brainforge case: the stream never saw it).
-        // The UNION (0.34.9 round 7, the PO audit point b): the tracker
-        // sessions (the stream events) AND the lister seeds (a revert staged
-        // PRE-restart - the brainforge case: the stream never saw it).
         for (const sessionID of new Set([
           ...executions.revertingSessions(),
           ...liveSessions.revertingSessions(),
@@ -266,21 +271,36 @@ export const MeshV2 = Plugin.define({
               if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(sessionID)) {
                 alertRevertPending.add(sessionID);
                 const age = Math.round(heldMs / 3600_000);
-                if (!escalateConfigured) {
-                  // escalateTo unset (0.34.9): the plugin.log line ONLY (the
-                  // opt-in rule - no mail, no channel guesswork).
+                // The SAME resolution as the starvation path (0.34.9 round 10,
+                // the brief fix 3): the deprecated escalateTo override if set,
+                // else the role resolver on the box bound to this session.
+                const overrideBox = escalateConfigured ? mailboxByName(db, escalateTo!) : null;
+                const boundBox = mailboxBySession(db, sessionID);
+                const target = overrideBox
+                  ? overrideBox
+                  : boundBox
+                    ? resolveEscalationTarget(db, boundBox.name, {
+                        escalateRole: options.escalateRole ?? DEFAULT_ESCALATE_ROLE,
+                        ...(options.leadRole !== undefined
+                          ? { leadRole: options.leadRole }
+                          : { leadRole: DEFAULT_LEAD_ROLE }),
+                      })
+                    : null;
+                // No target: ONE plugin.log line per pause (the brief fix 3)
+                // - no mail, no write, no channel guesswork.
+                if (!target) {
                   pluginWarn(
                     storeLogDir(db.path),
-                    `revert staged ${age}h on session ${sessionID.slice(0, 8)} - wake BLOCKED (set escalateTo to alert the lead)`,
+                    `revert staged ${age}h on session ${sessionID.slice(0, 8)} - wake BLOCKED, no escalation target on this node`,
                   );
                   return;
                 }
                 // kind fyi (the 0.34.8 rule): the alert NEVER prompts the
                 // BLOCKED session (admitted, never executed, replayed on
-                // commit = the token burn) - it rides to the lead's box.
+                // commit = the token burn) - it rides to the target's box.
                 deliverMessage(db, {
                   from: "mesh-wake",
-                  to_box: escalateTo!,
+                  to_box: target.name,
                   subject: `alert: revert staged ${age}h on session ${sessionID.slice(0, 8)}`,
                   body:
                     `Session ${sessionID.slice(0, 8)} has a STAGED revert - every mesh-mail ` +

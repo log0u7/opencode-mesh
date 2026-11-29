@@ -69,7 +69,13 @@ export function startSessionLister(options: SessionListerOptions): SessionLister
         // to the event stream).
         if (session.revert !== undefined) {
           reverting.add(session.id);
-          revertingSince.set(session.id, Date.now());
+          // The seed ONLY when absent (0.34.9 round 10): the refresh runs
+          // every 10s - re-stamping would reset the age of a pre-boot revert
+          // to 0 on EVERY refresh and the 6h operator alert would never fire
+          // (the brainforge case: staged 43h, the age never exceeded 10s).
+          if (!revertingSince.has(session.id)) {
+            revertingSince.set(session.id, Date.now());
+          }
         } else {
           reverting.delete(session.id);
           revertingSince.delete(session.id);

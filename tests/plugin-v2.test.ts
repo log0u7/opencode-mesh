@@ -619,3 +619,65 @@ describe("the /mesh board and inbox RPC bridges (0.34.0)", () => {
     await cleanup?.();
   });
 });
+
+describe("the revert watcher 6h alert (0.34.9 round 10, the brief fix 3)", () => {
+  it("resolves the target by ROLE and delivers exactly ONE fyi - never a prompt", async () => {
+    vi.useFakeTimers();
+    // The staged flag: the host's list AND the truth-check read the SAME
+    // truth (a commit/clear = the revert leaves the host list too).
+    let staged = true;
+    const dir = tmpDataDir();
+    const { ctx } = fakeCtx(dir, {
+      sessionList: async () => ({
+        data: staged ? [{ id: "s1", revert: { to: 3 } }] : [],
+      }),
+    });
+    ctx.session.get = (async (input: { sessionID: string }) =>
+      staged
+        ? { sessionID: input.sessionID, revert: { to: 3 } }
+        : { sessionID: input.sessionID }) as unknown as typeof ctx.session.get;
+    const cleanup = await pluginModule.setup(ctx);
+    // The fleet: NO orchestrator box - "a" (the reverting session's box,
+    // primary pool team:x) resolves to "tl", the lead of team:x. Zero config.
+    const peer = openMeshDb(`${dir}/mesh.db`);
+    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    peer.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
+    );
+    try {
+      // A revert staged 7h ago (fake timers): the watcher ticks every 60s,
+      // the alert fires at the first tick past the 6h threshold.
+      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
+      const alertRows = peer.conn.all<{ to_box: string; kind: string }>(
+        "SELECT d.to_box AS to_box, m.kind AS kind FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.subject LIKE 'alert: revert staged%'",
+      );
+      expect(alertRows).toHaveLength(1);
+      expect(alertRows[0]?.to_box).toBe("tl");
+      expect(alertRows[0]?.kind).toBe("fyi");
+      // NEVER a prompt into the reverting session (the token burn rule).
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+        )[0]?.n,
+      ).toBe(1);
+
+      // The revert CLEARS (the commit): un-hold, the once-per-pause resets.
+      staged = false;
+      await vi.advanceTimersByTimeAsync(120_000);
+      // A NEW revert staged (re-stage < 6h): the seed re-stamps, no alert.
+      staged = true;
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+        )[0]?.n,
+      ).toBe(1);
+    } finally {
+      await cleanup?.();
+      vi.useRealTimers();
+      peer.close();
+    }
+  });
+});

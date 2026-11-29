@@ -213,6 +213,11 @@ export type WakeHandle = {
 };
 
 export const DEFAULT_WAKE_INTERVAL_MS = 30_000;
+/** The escalation defaults (0.34.9 round 10, the spec): ONE constant each,
+ * reused by resolveEscalationTarget, the wake gate and the revert watcher.
+ * ONLY an explicit escalateRole: "" disables the escalation. */
+export const DEFAULT_ESCALATE_ROLE = "orchestrator";
+export const DEFAULT_LEAD_ROLE = "lead";
 export const DEFAULT_WAKE_COOLDOWN_MS = 60000;
 /** Consecutive prompts without the box being drained before the wake gives
  * up on it: the binding is wrong (the bound session never reads this box) —
@@ -271,8 +276,8 @@ export function resolveEscalationTarget(
   box: string,
   opts: { escalateRole?: string; leadRole?: string },
 ): Mailbox | null {
-  const escalateRole = opts.escalateRole === undefined ? "orchestrator" : opts.escalateRole;
-  const leadRole = opts.leadRole === undefined ? "lead" : opts.leadRole;
+  const escalateRole = opts.escalateRole === undefined ? DEFAULT_ESCALATE_ROLE : opts.escalateRole;
+  const leadRole = opts.leadRole === undefined ? DEFAULT_LEAD_ROLE : opts.leadRole;
   // a) The orchestrator role, most recent last_seen (the self-guard: the
   // starved box never escalates to itself).
   if (escalateRole.length > 0) {
@@ -353,7 +358,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
   // Token economy (0.16.0): pool broadcasts never wake by default; since
   // 0.17.0 the sender can flag one deliberate broadcast wake:true.
   const wakePools = options.wakePools ?? false;
-  const escalateRole = options.escalateRole ?? ""; // unset = role resolver only
+  const escalateRole = options.escalateRole ?? DEFAULT_ESCALATE_ROLE;
   // The enable gate (0.34.9 round 7): the ROLE resolver OR the deprecated
   // escalateTo override - an operator with ONLY escalateTo set (the exact
   // case the JSDoc promises) must still escalate (the claim-vs-code #5: the
@@ -508,9 +513,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
             const target = override
               ? { name: override.name }
               : resolveEscalationTarget(options.db, box.name, {
-                  ...(options.escalateRole !== undefined
-                    ? { escalateRole: options.escalateRole }
-                    : {}),
+                  escalateRole: options.escalateRole ?? DEFAULT_ESCALATE_ROLE, // the default rides (the fix 2)
                   ...(options.leadRole !== undefined ? { leadRole: options.leadRole } : {}),
                 });
             // The self-guard: target === box = nothing (a starving lead
@@ -526,7 +529,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
                 escalateWarnedOnce.set(box.name, true);
                 pluginWarn(
                   storeLogDir(options.db.path),
-                  `escalation skipped: no '${options.escalateRole ?? "orchestrator"}' or '${options.leadRole ?? "lead"}' mailbox for the box '${box.name}' — it stays starved silently`,
+                  `escalation skipped: no '${options.escalateRole ?? DEFAULT_ESCALATE_ROLE}' or '${options.leadRole ?? DEFAULT_LEAD_ROLE}' mailbox for the box '${box.name}' — it stays starved silently`,
                 );
               }
               continue;
