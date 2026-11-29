@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-guard at every step: target === box = nothing. The pool match rides
   `json_each` (the LIKE wildcards `_`/`%` are dead).
 - The disabled mode (escalateRole EMPTY STRING ONLY) = NO resolve, NO
-  escalated_at claim, NO warn. Unset = the DEFAULT "orchestrator" (the
-  escalation is ON by default, the Greg spec 0.34.9 round 10).
+  escalated_at claim, NO warn - the revert watcher 6h alert included (the
+  full silence). Unset = the DEFAULT "orchestrator" (the escalation is ON
+  by default, the Greg spec 0.34.9 round 10).
 - The revert watcher truth-check: every 60s the marked sessions are
   re-verified against the HOST (ctx.session.get(id).revert - the stream can
   lie), the stale stream entry un-holds, a still-staged session past 6h

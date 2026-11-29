@@ -245,7 +245,7 @@ export const MeshV2 = Plugin.define({
       );
     }
     let revertWatcher: ReturnType<typeof setInterval> | undefined;
-    const alertRevertPending = new Set<string>(); // once per pause
+    const alertRevertPending = new Set<string>(); // once per (session, staging stamp)
     if (typeof ctx.session.get === "function") {
       revertWatcher = setInterval(() => {
         // The UNION (0.34.9 round 7, the PO audit point b): the tracker
@@ -260,16 +260,27 @@ export const MeshV2 = Plugin.define({
             .then((info: { revert?: unknown } | null | undefined) => {
               const stillStaged = info?.revert !== undefined && info?.revert !== null;
               if (!stillStaged) {
-                // The stream lied (stale): un-hold NOW.
+                // The stream lied (stale): un-hold NOW. The alert budget is
+                // keyed by (session, staging stamp) - a re-stage re-opens it
+                // with the fresh stamp, no explicit delete rides here.
                 executions.unstageRevert(sessionID);
-                alertRevertPending.delete(sessionID);
                 return;
               }
               const since =
                 executions.revertingSince(sessionID) ?? liveSessions.revertingSince?.(sessionID);
               const heldMs = since === undefined ? 0 : Date.now() - since;
-              if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(sessionID)) {
-                alertRevertPending.add(sessionID);
+              // The once-per-PAUSE (0.34.9 round 10 bis): keyed by (session,
+              // staging stamp) - a clear + re-stage (event OR lister seed)
+              // opens a NEW period with the fresh stamp. The lister purges the
+              // seed before any watcher tick can truth-check a clear, so a
+              // session-keyed map would stay stuck across periods.
+              const alertKey = `${sessionID}:${since}`;
+              if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(alertKey)) {
+                alertRevertPending.add(alertKey);
+                // The ONLY disable (the spec, the round-10 asymmetry): an
+                // explicit escalateRole "" disables EVERYTHING - the starvation
+                // AND this watcher. Full silence: no fyi, no log line.
+                if (options.escalateRole === "") return;
                 const age = Math.round(heldMs / 3600_000);
                 // The SAME resolution as the starvation path (0.34.9 round 10,
                 // the brief fix 3): the deprecated escalateTo override if set,
@@ -317,7 +328,6 @@ export const MeshV2 = Plugin.define({
               const message = error instanceof Error ? error.message : String(error);
               if (message.includes("not open") || message.includes("does not exist")) {
                 executions.unstageRevert(sessionID);
-                alertRevertPending.delete(sessionID);
               } else {
                 pluginWarn(
                   storeLogDir(db.path),

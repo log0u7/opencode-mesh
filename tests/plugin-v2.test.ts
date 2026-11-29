@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -628,8 +628,10 @@ describe("the revert watcher 6h alert (0.34.9 round 10, the brief fix 3)", () =>
     let staged = true;
     const dir = tmpDataDir();
     const { ctx } = fakeCtx(dir, {
+      // The clear = the session STILL LISTED without the revert field (the
+      // real host shape): the lister's else branch purges the seed stamp.
       sessionList: async () => ({
-        data: staged ? [{ id: "s1", revert: { to: 3 } }] : [],
+        data: staged ? [{ id: "s1", revert: { to: 3 } }] : [{ id: "s1" }],
       }),
     });
     ctx.session.get = (async (input: { sessionID: string }) =>
@@ -674,6 +676,55 @@ describe("the revert watcher 6h alert (0.34.9 round 10, the brief fix 3)", () =>
           "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
         )[0]?.n,
       ).toBe(1);
+      // The re-staged revert PAST 6h: the second ONE alert (the once-per-pause
+      // reset on the clear opened a new period; the fresh seed stamp puts the
+      // re-send > 6h past the first alert, so the dedupe window is closed).
+      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+        )[0]?.n,
+      ).toBe(2);
+    } finally {
+      await cleanup?.();
+      vi.useRealTimers();
+      peer.close();
+    }
+  });
+});
+
+describe("the escalateRole '' full silence (0.34.9 round 10, the asymmetry)", () => {
+  it("an explicit '' disables the revert watcher too: no fyi, no log line", async () => {
+    vi.useFakeTimers();
+    const dir = tmpDataDir();
+    const { ctx } = fakeCtx(dir, {
+      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
+      options: { escalateRole: "" },
+    });
+    ctx.session.get = (async (input: { sessionID: string }) => ({
+      sessionID: input.sessionID,
+      revert: { to: 3 },
+    })) as unknown as typeof ctx.session.get;
+    const cleanup = await pluginModule.setup(ctx);
+    const peer = openMeshDb(`${dir}/mesh.db`);
+    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    peer.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
+    );
+    try {
+      // The revert held 7h: the starvation escalation AND the watcher are
+      // BOTH silent (the ONLY disable - the spec).
+      await vi.advanceTimersByTimeAsync(7 * 3600_000);
+      expect(
+        peer.conn.all<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+        )[0]?.n,
+      ).toBe(0);
+      const log = existsSync(join(dir, "plugin.log"))
+        ? readFileSync(join(dir, "plugin.log"), "utf8")
+        : "";
+      expect(log).not.toContain("revert staged");
     } finally {
       await cleanup?.();
       vi.useRealTimers();
