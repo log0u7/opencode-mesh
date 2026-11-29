@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { openMeshDb } from "../src/lib/db.js";
 import {
+  seenBoxCount,
   inboxRows,
   ackInbox,
   claimFlash,
@@ -1292,10 +1293,12 @@ describe("P1.1 (refonte): the flash carries the content — one turn instead of 
     expect(res.content).toContain("body one");
     expect(res.content).toContain("s2");
     expect(res.content).toContain("body two");
-    // 0.34.8: the inline consume marks the batch DELIVERED (the agent has
-    // the content, the read = the drain ack) — the delivered tier counts in
-    // unreadBoxCount (the mail stays visible until the drain).
-    expect(unreadBoxCount(db, "a")).toBe(2);
+    // 0.34.8 round 2: the inline consume = DELIVERED, and the delivered tier
+    // is OUT of unreadBoxCount (the unread counter = the wake signal only -
+    // the flash consumed = not wakeable again). The content = in tasks.input
+    // (the mesh_inbox shows it as the compact "(seen)" line).
+    expect(unreadBoxCount(db, "a")).toBe(0);
+    expect(seenBoxCount(db, "a")).toBe(2);
     expect(
       db.conn
         .all<{ status: string }>("SELECT status FROM deliveries WHERE to_box = 'a'")
@@ -1669,5 +1672,117 @@ describe("the REAL drain after the flash-consume (0.34.8, the reviewer's blocker
     // The count after the drain: 0 (the mail read).
     expect(unreadBoxCount(db, "a")).toBe(0);
     db.close();
+  });
+});
+
+describe("the seen tier out of the counters + the mesh_inbox compact line (0.34.8 review)", () => {
+  it("flash inlined => unreadBoxCount 0, the mesh_inbox shows the seen line WITHOUT the body repeat", () => {
+    const db = openMeshDb(":memory:");
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, {
+      from: "n",
+      to_box: "a",
+      subject: "the subject",
+      body: "the body repeat",
+      created_at: 1000,
+    });
+    const res = claimFlashWithContent(db, "a", Date.now(), 10 * 60 * 1000, 600);
+    expect(res.claimed).toBe(1);
+    // The unread counter = 0 (the wake signal consumed).
+    expect(unreadBoxCount(db, "a")).toBe(0);
+    expect(seenBoxCount(db, "a")).toBe(1);
+    // The mesh_inbox: the compact line, NO body.
+    const rows = inboxRows(db, "s1");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.seen).toBe(true);
+    expect(rows[0]?.body).toBe("the body repeat"); // the row carries it (the JSON picks)
+    // The drain completes the read: the tier gone.
+    ackInbox(
+      db,
+      rows.map((r) => r.delivery_id),
+    );
+    expect(seenBoxCount(db, "a")).toBe(0);
+    db.close();
+  });
+});
+
+describe("the atomic escalation (0.34.8 review): two concurrent instances, ONE alert", () => {
+  it("two startWakeLoop on the same DB: the SQL single-flight = one alert total", async () => {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    for (let i = 0; i < 6; i++) {
+      deliverMessage(db, {
+        from: "n",
+        to_box: "a",
+        subject: `m${i}`,
+        body: "b",
+        created_at: 1000 + i,
+      });
+    }
+    db.conn.run("UPDATE deliveries SET flash_count = 99");
+    const h1 = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    const h2 = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    h1.stop();
+    h2.stop();
+    const alerts = db.conn.all<{ kind: string }>(
+      "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+    );
+    expect(alerts).toHaveLength(1); // the SQL single-flight
+    expect(alerts[0]?.kind).toBe("fyi");
+    db.close();
+  });
+});
+
+describe("the revert warn = once per pause (0.34.8 review)", () => {
+  it("100 ticks with a revert staged => ONE plugin.warn line", async () => {
+    const warns: string[] = [];
+    const pluginLog = await import("../src/lib/plugin-log.js");
+    const spy = vi.spyOn(pluginLog, "pluginWarn").mockImplementation((dir, msg) => {
+      void dir;
+      warns.push(msg);
+    });
+    try {
+      const db = openMeshDb(":memory:");
+      const prompts: Array<{ sessionID: string; text: string }> = [];
+      const prompt = vi.fn(async (sessionID: string, text: string) => {
+        prompts.push({ sessionID, text });
+      });
+      const reverting = new Set<string>();
+      reverting.add("s1");
+      registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+      deliverMessage(db, { from: "n", to_box: "a", subject: "s", body: "b", created_at: 1000 });
+      const handle = startWakeLoop({
+        db,
+        prompt,
+        sessionKnown: () => true,
+        sessionReverting: (sid) => reverting.has(sid),
+        intervalMs: 5,
+        cooldownMs: 5000,
+      });
+      await new Promise((r) => setTimeout(r, 120)); // ~24 ticks
+      handle.stop();
+      const gateLines = warns.filter((w) => w.includes("wake paused: revert staged"));
+      expect(gateLines).toHaveLength(1); // ONCE, not per tick
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

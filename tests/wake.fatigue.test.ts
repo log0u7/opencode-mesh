@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { openMeshDb } from "../src/lib/db.js";
 import {
+  seenBoxCount,
   askTask,
   claimFlashWithContent,
   deliverMessage,
@@ -58,10 +59,11 @@ describe("the task avis link (0.33.4-1): the flash consumes, the reminder dies",
     // The state and the first 400 chars of the result ride.
     expect(claim.content!.length).toBeLessThan(600);
 
-    // 0.34.8: the inline consume = DELIVERED (the content shown, the read =
-    // the drain) — the delivered tier counts in unreadBoxCount (visible to
-    // the drain) and is NOT re-claimable (the content was shown).
-    expect(unreadBoxCount(db, "alice")).toBe(1);
+    // 0.34.8 round 2: the inline consume = DELIVERED, OUT of unreadBoxCount
+    // (the wake signal = the unread only). The later re-claim claims
+    // NOTHING (the delivered = not re-claimable, the content was shown).
+    expect(unreadBoxCount(db, "alice")).toBe(0);
+    expect(seenBoxCount(db, "alice")).toBe(1);
     const later = claimFlashWithContent(db, "alice", now + 600_000, 600_000, 600);
     expect(later.claimed).toBe(0);
     const st = db.conn.get<{ status: string }>(

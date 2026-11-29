@@ -267,6 +267,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
   const escalateTo = options.escalateTo ?? "orq";
   const lastUnread = new Map<string, number>();
   const escalated = new Map<string, number>();
+  const revertingWarned = new Set<string>();
   // Collapse gate (0.28.0): at most ONE wake prompt in flight per session.
   // The host queue delivers one queued item per idle cycle: a second queued
   // prompt fires later with its count and subject already stale — the
@@ -366,10 +367,15 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           // A staged revert (0.34.8, the brainforge incident): the synthetic
           // prompts are ADMITTED but never EXECUTED - hold the claim, the
           // fatigue stays untouched, the resume = at the commit. The warn
-          // rides the flash claim (once per flash cycle, not per tick).
-          pluginWarn(storeLogDir(options.db.path), `wake paused: revert staged box=${box.name}`);
+          // = ONCE per pause (the revertingWarned set - the 100-tick mute
+          // must not write 100 log lines), not per tick.
+          if (!revertingWarned.has(box.name)) {
+            pluginWarn(storeLogDir(options.db.path), `wake paused: revert staged box=${box.name}`);
+            revertingWarned.add(box.name);
+          }
           continue;
         }
+        revertingWarned.delete(box.name);
         // The single-flight claim (0.32.0): the flash is DB-arbitrated across
         // every instance and process sharing the store. 0 claimed = someone
         // else announced these rows, nothing fresh, OR the rows are past the
@@ -383,18 +389,21 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
           // the deliveries persists across restarts (the brainforge incident
           // fired 23 hourly alerts - the in-memory map died at every plugin
           // reload). A delivery escalates ONCE ever: the drain clears it.
-          const starved = options.db.conn.get<{ n: number }>(
-            `SELECT COUNT(*) AS n FROM deliveries d
-              WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?
-              AND d.escalated_at IS NULL`,
-            [box.name, FATIGUE_MAX_FLASHES + 1],
-          )?.n;
-          if (starved && starved > 0) {
-            escalateBox(options.db, escalateTo, box.name, starved, stat.subject, escalated);
-            options.db.conn.run(
-              `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
-              [now, box.name, FATIGUE_MAX_FLASHES + 1],
-            );
+          // The ATOMIC escalation (0.34.8 round 2, the PO audit): the UPDATE
+          // claims the deliveries (the escalated_at set), the alert fires
+          // ONLY if the claim won (changes > 0) - two concurrent instances
+          // can never both alert (the single-flight in SQL).
+          const claimed = options.db.conn.run(
+            `UPDATE deliveries SET escalated_at = ? WHERE to_box = ? AND status IN ('unread', 'delivered') AND flash_count >= ? AND escalated_at IS NULL`,
+            [now, box.name, FATIGUE_MAX_FLASHES + 1],
+          ).changes;
+          if (claimed > 0) {
+            const starved = options.db.conn.get<{ n: number }>(
+              `SELECT COUNT(*) AS n FROM deliveries d
+                WHERE d.to_box = ? AND d.status IN ('unread', 'delivered') AND d.flash_count >= ?`,
+              [box.name, FATIGUE_MAX_FLASHES + 1],
+            )?.n;
+            escalateBox(options.db, escalateTo, box.name, starved ?? 0, stat.subject, escalated);
           }
           continue;
         }

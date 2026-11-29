@@ -81,6 +81,9 @@ export type InboxRow = {
   created_at: number;
   /** Present when the session owns several mailboxes: which box got it. */
   box?: string | null;
+  /** 0.34.8: the content was SHOWN in a flash but never read — the inbox
+   * shows it as one compact "(seen)" line, no body repeat. */
+  seen?: boolean;
 };
 
 // 7 days: read or not, a message older than this is swept at server boot.
@@ -450,10 +453,11 @@ function deliveryRows(db: MeshDb, box: string): InboxRow[] {
       m_body: string;
       m_reply_to: string | null;
       m_created: number;
+      d_status: string;
     }>(
       `SELECT d.id AS delivery_id, m.id AS m_id, m.from_node AS m_from, m.from_box AS m_from_box,
               m.subject AS m_subject, m.body AS m_body, m.reply_to AS m_reply_to,
-              m.created_at AS m_created
+              m.created_at AS m_created, d.status AS d_status
        FROM deliveries d JOIN messages m ON m.id = d.message_id
        WHERE d.to_box = ? AND d.status IN ('unread', 'delivered')
        ORDER BY d.created_at ASC`,
@@ -468,6 +472,7 @@ function deliveryRows(db: MeshDb, box: string): InboxRow[] {
       body: row.m_body,
       reply_to: row.m_reply_to,
       created_at: row.m_created,
+      seen: row.d_status === "delivered",
     }));
 }
 
@@ -696,7 +701,19 @@ export function unreadCount(db: MeshDb): number {
 export function unreadBoxCount(db: MeshDb, box: string): number {
   return (
     db.conn.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status IN ('unread', 'delivered')",
+      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status = 'unread'",
+      [box],
+    )?.count ?? 0
+  );
+}
+
+/** The flash-consumed deliveries (0.34.8): the content was SHOWN in the
+ * flash but never read - the mesh_inbox shows them as one compact line
+ * each, no body repeat. The drain completes the read. */
+export function seenBoxCount(db: MeshDb, box: string): number {
+  return (
+    db.conn.get<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status = 'delivered'",
       [box],
     )?.count ?? 0
   );
@@ -741,10 +758,10 @@ export function wakeBoxStats(db: MeshDb): WakeBoxStat[] {
                             AND (SELECT COUNT(*) FROM deliveries d2 WHERE d2.message_id = m.id) <= 1)
                        THEN 1 ELSE 0 END) AS wakeable,
               (SELECT m3.subject FROM deliveries d3 JOIN messages m3 ON m3.id = d3.message_id
-                WHERE d3.to_box = d.to_box AND d3.status IN ('unread', 'delivered')
+                WHERE d3.to_box = d.to_box AND d3.status = 'unread'
                 ORDER BY d3.created_at ASC, d3.id ASC LIMIT 1) AS subject
        FROM deliveries d JOIN messages m ON m.id = d.message_id
-       WHERE d.status IN ('unread', 'delivered')
+       WHERE d.status = 'unread'
          AND d.to_box NOT IN (SELECT name FROM mailboxes WHERE node_id IS NOT NULL)
        GROUP BY d.to_box`,
     )
