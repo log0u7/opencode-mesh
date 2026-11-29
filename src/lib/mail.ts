@@ -690,7 +690,7 @@ export function unreadCount(db: MeshDb): number {
 export function unreadBoxCount(db: MeshDb, box: string): number {
   return (
     db.conn.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status = 'unread'",
+      "SELECT COUNT(*) AS count FROM deliveries WHERE to_box = ? AND status IN ('unread', 'delivered')",
       [box],
     )?.count ?? 0
   );
@@ -735,10 +735,10 @@ export function wakeBoxStats(db: MeshDb): WakeBoxStat[] {
                             AND (SELECT COUNT(*) FROM deliveries d2 WHERE d2.message_id = m.id) <= 1)
                        THEN 1 ELSE 0 END) AS wakeable,
               (SELECT m3.subject FROM deliveries d3 JOIN messages m3 ON m3.id = d3.message_id
-                WHERE d3.to_box = d.to_box AND d3.status = 'unread'
+                WHERE d3.to_box = d.to_box AND d3.status IN ('unread', 'delivered')
                 ORDER BY d3.created_at ASC, d3.id ASC LIMIT 1) AS subject
        FROM deliveries d JOIN messages m ON m.id = d.message_id
-       WHERE d.status = 'unread'
+       WHERE d.status IN ('unread', 'delivered')
          AND d.to_box NOT IN (SELECT name FROM mailboxes WHERE node_id IS NOT NULL)
        GROUP BY d.to_box`,
     )
@@ -1099,8 +1099,11 @@ export function claimFlashWithContent(
       // never fits must not be consumed by a reminder either).
       const consume = r.task_id !== null || (fits && r.flashed_at === null);
       const res = db.conn.run(
+        // The inline consume = 'delivered' (0.34.8, the PO audit): the agent
+        // has the content in the flash but has NOT read it — the 'read' = the
+        // drain ack only. The delivered tier = admitted-and-shown.
         `UPDATE deliveries SET flashed_at = ?, flash_count = flash_count + 1${
-          consume ? ", status = 'read'" : ""
+          consume ? ", status = 'delivered'" : ""
         } WHERE id = ? AND status = 'unread'`,
         [now, r.id],
       );

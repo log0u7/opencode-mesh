@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { openMeshDb } from "../src/lib/db.js";
 import {
+  ackInbox,
   claimFlash,
   claimFlashWithContent,
   deliverMessage,
@@ -1290,9 +1291,15 @@ describe("P1.1 (refonte): the flash carries the content — one turn instead of 
     expect(res.content).toContain("body one");
     expect(res.content).toContain("s2");
     expect(res.content).toContain("body two");
-    // The same UPDATE marked the batch READ: the drain after the flash is
-    // EMPTY — the -1 turn is the whole point.
-    expect(unreadBoxCount(db, "a")).toBe(0);
+    // 0.34.8: the inline consume marks the batch DELIVERED (the agent has
+    // the content, the read = the drain ack) — the delivered tier counts in
+    // unreadBoxCount (the mail stays visible until the drain).
+    expect(unreadBoxCount(db, "a")).toBe(2);
+    expect(
+      db.conn
+        .all<{ status: string }>("SELECT status FROM deliveries WHERE to_box = 'a'")
+        .every((r) => r.status === "delivered"),
+    ).toBe(true);
     const rows = db.conn.all<{ flashed_at: number | null }>(
       "SELECT flashed_at FROM deliveries WHERE to_box = 'a'",
     );
@@ -1429,6 +1436,207 @@ describe("the ticking guard: a hung prompt must not freeze the loop (0.34.1, the
     expect(flashed.get("second")).toBeGreaterThanOrEqual(1);
     expect(prompts).toBeGreaterThan(firstFlashes); // the second prompt fired too
     handle.stop();
+    db.close();
+  });
+});
+
+describe("the revert gate (0.34.8, the brainforge incident)", () => {
+  // The brainforge incident: a staged revert (the operator undid the session
+  // without committing) kept the synthetic prompts ADMITTED but never
+  // EXECUTED - the flash_count climbed to the cap, 23 hourly escalations
+  // fired, and the session stayed silent for 43h. The wake must read the
+  // revert state and hold the claim while a revert is staged.
+  function setup(boxes: string[]) {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    const reverting = new Set<string>();
+    const running = new Set<string>();
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      sessionRunning: (sid) => running.has(sid),
+      sessionReverting: (sid) => reverting.has(sid),
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    return { db, prompts, reverting, running, handle };
+  }
+
+  it("a staged revert holds the claim: flash_count 0, no prompt, the fatigue untouched", async () => {
+    const { db, prompts, reverting, handle } = setup(["s1"]);
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, {
+      from: "n",
+      to_box: "a",
+      subject: "the mail",
+      body: "b",
+      created_at: 1000,
+    });
+    reverting.add("s1");
+    const handle_ = handle;
+    await new Promise((r) => setTimeout(r, 60));
+    handle_.stop();
+
+    expect(prompts).toHaveLength(0); // no prompt fired
+    const flashed = db.conn
+      .all<{ flash_count: number }>("SELECT flash_count FROM deliveries WHERE to_box = 'a'")
+      .map((r) => r.flash_count);
+    expect(flashed.every((n) => n === 0)).toBe(true); // the claim held
+    db.close();
+  });
+
+  it("the revert commit (the operator message) frees the claim: one flash, the prompt fires", async () => {
+    const { db, prompts, reverting, handle } = setup(["s1"]);
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, {
+      from: "n",
+      to_box: "a",
+      subject: "the mail",
+      body: "b",
+      created_at: 1000,
+    });
+    reverting.add("s1");
+    await new Promise((r) => setTimeout(r, 40));
+    reverting.delete("s1"); // the revert commit
+    await new Promise((r) => setTimeout(r, 60));
+    handle.stop();
+
+    expect(prompts.length).toBeGreaterThanOrEqual(1); // the prompt fired after the commit
+    const flashed = db.conn
+      .all<{ flash_count: number }>("SELECT flash_count FROM deliveries WHERE to_box = 'a'")
+      .map((r) => r.flash_count);
+    expect(flashed.some((n) => n > 0)).toBe(true); // the claim released
+    db.close();
+  });
+
+  it("the tracker observes the revert events like the execution ones", () => {
+    const backing = new Set<string>();
+    const tracker = createExecutionTracker(backing);
+    tracker.observe({ type: "session.revert.staged", data: { sessionID: "s9" } });
+    expect(tracker.isReverting("s9")).toBe(true);
+    tracker.observe({ type: "session.revert.cleared", data: { sessionID: "s9" } });
+    expect(tracker.isReverting("s9")).toBe(false);
+    tracker.observe({ type: "session.revert.committed", data: { sessionID: "s9" } });
+    expect(tracker.isReverting("s9")).toBe(false);
+  });
+});
+
+describe("the escalation dedup in DB (0.34.8): one alert PER DELIVERY, never re-fired", () => {
+  it("a restart does not re-alert: the escalated_at in the deliveries persists", async () => {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    // The rows past the cap: the escalation condition.
+    for (let i = 0; i < 6; i++) {
+      deliverMessage(db, {
+        from: "n",
+        to_box: "a",
+        subject: `m${i}`,
+        body: "b",
+        created_at: 1000 + i,
+      });
+    }
+    db.conn.run("UPDATE deliveries SET flash_count = 99");
+    const handle1 = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    handle1.stop();
+    // The alert = a deliverMessage (an fyi to orq), not a prompt.
+    const alertCount = () =>
+      db.conn.all<{ kind: string }>(
+        "SELECT kind FROM messages WHERE subject LIKE '%never drains%'",
+      );
+    expect(alertCount()).toHaveLength(1); // one alert fired
+    expect(alertCount()[0]?.kind).toBe("fyi");
+
+    // THE RESTART: a fresh instance (the in-memory map empty) - the DB flag
+    // holds, NO second alert.
+    const prompts2: Array<{ sessionID: string; text: string }> = [];
+    const prompt2 = vi.fn(async (sessionID: string, text: string) => {
+      prompts2.push({ sessionID, text });
+    });
+    const handle2 = startWakeLoop({
+      db,
+      prompt: prompt2,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    handle2.stop();
+    expect(alertCount()).toHaveLength(1); // THE RESTART = silent (the DB flag holds)
+    db.close();
+  });
+
+  it("the alert rides kind fyi: no wake of orq (the hourly turn killer)", async () => {
+    const db = openMeshDb(":memory:");
+    const prompts: Array<{ sessionID: string; text: string }> = [];
+    const prompt = vi.fn(async (sessionID: string, text: string) => {
+      prompts.push({ sessionID, text });
+    });
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(db, { name: "orq", session_id: "s2", now: 1000 });
+    for (let i = 0; i < 6; i++) {
+      deliverMessage(db, {
+        from: "n",
+        to_box: "a",
+        subject: `m${i}`,
+        body: "b",
+        created_at: 1000 + i,
+      });
+    }
+    db.conn.run("UPDATE deliveries SET flash_count = 99");
+    const handle = startWakeLoop({
+      db,
+      prompt,
+      sessionKnown: () => true,
+      intervalMs: 10,
+      cooldownMs: 5000,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    handle.stop();
+    const alert = db.conn.get<{ kind: string }>(
+      "SELECT kind FROM messages WHERE subject LIKE '%never drains%' ORDER BY created_at DESC LIMIT 1",
+    );
+    expect(alert?.kind).toBe("fyi"); // the fyi = no wake
+    db.close();
+  });
+});
+
+describe("the flash inline = delivered, NOT read (0.34.8)", () => {
+  it("claimFlashWithContent marks the batch delivered (the drain/read = the ack only)", () => {
+    const db = openMeshDb(":memory:");
+    registerMailbox(db, { name: "a", session_id: "s1", now: 1000 });
+    deliverMessage(db, { from: "n", to_box: "a", subject: "s1", body: "body", created_at: 1000 });
+    const res = claimFlashWithContent(db, "a", Date.now(), 10 * 60 * 1000, 600);
+    expect(res.claimed).toBe(1);
+    expect(res.content).not.toBeNull();
+    // RED on main: the claim marked the batch READ (the agent never read it).
+    const status = db.conn.get<{ status: string }>(
+      "SELECT status FROM deliveries WHERE to_box = 'a'",
+    )?.status;
+    expect(status).toBe("delivered");
+    // The drain ack completes the read: the delivered -> read.
+    const deliveryId = db.conn.get<{ id: string }>(
+      "SELECT id FROM deliveries WHERE to_box = 'a'",
+    )?.id;
+    ackInbox(db, [deliveryId!]);
+    expect(
+      db.conn.get<{ status: string }>("SELECT status FROM deliveries WHERE to_box = 'a'")?.status,
+    ).toBe("read");
     db.close();
   });
 });
