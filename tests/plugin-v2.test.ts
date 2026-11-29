@@ -732,3 +732,113 @@ describe("the escalateRole '' full silence (0.34.9 round 10, the asymmetry)", ()
     }
   });
 });
+
+describe("the alert budget prune + the stream-lie edge (0.34.9 round 10ter)", () => {
+  it("(a) a pause staged > 24h re-alerts once per 24h (the prune re-opens the budget)", async () => {
+    vi.useFakeTimers();
+    const dir = tmpDataDir();
+    const { ctx } = fakeCtx(dir, {
+      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
+    });
+    ctx.session.get = (async (input: { sessionID: string }) => ({
+      sessionID: input.sessionID,
+      revert: { to: 3 },
+    })) as unknown as typeof ctx.session.get;
+    const cleanup = await pluginModule.setup(ctx);
+    const peer = openMeshDb(`${dir}/mesh.db`);
+    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    peer.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
+    );
+    const count = () =>
+      peer.conn.all<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+      )[0]?.n;
+    try {
+      // The alert at 6h (the period opens; the budget ts = the alert time).
+      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
+      expect(count()).toBe(1);
+      // The pause HOLDS: the cadence = 24h after the LAST alert, not the
+      // staging - no re-alert at 23h nor 25h.
+      await vi.advanceTimersByTimeAsync(17 * 3600_000);
+      expect(count()).toBe(1);
+      await vi.advanceTimersByTimeAsync(2 * 3600_000);
+      expect(count()).toBe(1);
+      // Past 24h since the alert (~30h): the prune, the next tick re-alerts
+      // (the operator reminder for the still-staged pause).
+      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
+      expect(count()).toBe(2);
+    } finally {
+      await cleanup?.();
+      vi.useRealTimers();
+      peer.close();
+    }
+  }, 30_000);
+
+  it("(b) a FAUX clear event (the stream lies, the host still staged) = exactly ONE alert total", async () => {
+    vi.useFakeTimers();
+    const eventQueue: Array<Record<string, unknown>> = [];
+    let wake: (() => void) | null = null;
+    const dir = tmpDataDir();
+    const { ctx } = fakeCtx(dir, {
+      sessionList: async () => ({ data: [{ id: "s1", revert: { to: 3 } }] }),
+    });
+    (ctx as { event: unknown }).event = {
+      subscribe: () =>
+        (async function* () {
+          for (;;) {
+            if (eventQueue.length === 0) {
+              await new Promise<void>((r) => {
+                wake = r;
+              });
+            }
+            yield eventQueue.shift();
+          }
+        })(),
+    };
+    const pushEvent = (event: Record<string, unknown>): void => {
+      eventQueue.push(event);
+      wake?.();
+      wake = null;
+    };
+    ctx.session.get = (async (input: { sessionID: string }) => ({
+      sessionID: input.sessionID,
+      revert: { to: 3 },
+    })) as unknown as typeof ctx.session.get;
+    const cleanup = await pluginModule.setup(ctx);
+    const peer = openMeshDb(`${dir}/mesh.db`);
+    registerMailbox(peer, { name: "a", session_id: "s1", now: 1000 });
+    registerMailbox(peer, { name: "tl", session_id: "s2", role: "lead", now: 2000 });
+    peer.conn.run(
+      "UPDATE mailboxes SET primary_pool = 'team:x', pools = '[\"team:x\"]' WHERE name IN ('a','tl')",
+    );
+    const count = () =>
+      peer.conn.all<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM messages WHERE subject LIKE 'alert: revert staged%'",
+      )[0]?.n;
+    try {
+      // The seed stamp (boot) rides first; the EVENT stamps a few seconds
+      // later (a different since -> a different budget key).
+      await vi.advanceTimersByTimeAsync(5_000);
+      pushEvent({ type: "session.revert.staged", data: { sessionID: "s1" } });
+      await vi.advanceTimersByTimeAsync(6 * 3600_000 + 120_000);
+      expect(count()).toBe(1);
+      // The stream LIES: a cleared event while the host still holds the
+      // revert. The tracker drops the event stamp; the watcher falls back to
+      // the seed stamp -> a NEW key -> an alert attempt SECONDS after the
+      // first -> the re-send dedupe (identical bytes, < 2 min, unread)
+      // collapses it. ONE alert total.
+      pushEvent({ type: "session.revert.cleared", data: { sessionID: "s1" } });
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(count()).toBe(1);
+      // And it stays ONE: the collapsed attempt marked the (new) budget.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(count()).toBe(1);
+    } finally {
+      await cleanup?.();
+      vi.useRealTimers();
+      peer.close();
+    }
+  });
+});

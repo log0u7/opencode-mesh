@@ -245,9 +245,17 @@ export const MeshV2 = Plugin.define({
       );
     }
     let revertWatcher: ReturnType<typeof setInterval> | undefined;
-    const alertRevertPending = new Set<string>(); // once per (session, staging stamp)
+    const alertRevertPending = new Map<string, number>(); // alert budget: (session, staging stamp) -> the last alert ts
     if (typeof ctx.session.get === "function") {
       revertWatcher = setInterval(() => {
+        // The memory bound (0.34.9, the review round 10bis): a budget entry
+        // not alerted for > 24h is pruned (a stale staging period). The
+        // re-alert cadence lives in the gate below: ONE fyi per 24h per
+        // pause - the operator reminder, never the 23-hourly spam.
+        const nowMs = Date.now();
+        for (const [key, lastAlert] of alertRevertPending) {
+          if (nowMs - lastAlert > 24 * 3600_000) alertRevertPending.delete(key);
+        }
         // The UNION (0.34.9 round 7, the PO audit point b): the tracker
         // sessions (the stream events) AND the lister seeds (a revert staged
         // PRE-restart - the brainforge case: the stream never saw it).
@@ -273,10 +281,16 @@ export const MeshV2 = Plugin.define({
               // staging stamp) - a clear + re-stage (event OR lister seed)
               // opens a NEW period with the fresh stamp. The lister purges the
               // seed before any watcher tick can truth-check a clear, so a
-              // session-keyed map would stay stuck across periods.
+              // session-keyed map would stay stuck across periods. The
+              // cadence (0.34.9 round 10ter): ONE fyi per 24h per pause - the
+              // value = the last alert ts, the gate re-alerts past 24h.
               const alertKey = `${sessionID}:${since}`;
-              if (heldMs > revertAlertThresholdMs && !alertRevertPending.has(alertKey)) {
-                alertRevertPending.add(alertKey);
+              const lastAlert = alertRevertPending.get(alertKey);
+              if (
+                heldMs > revertAlertThresholdMs &&
+                (lastAlert === undefined || nowMs - lastAlert > 24 * 3600_000)
+              ) {
+                alertRevertPending.set(alertKey, nowMs);
                 // The ONLY disable (the spec, the round-10 asymmetry): an
                 // explicit escalateRole "" disables EVERYTHING - the starvation
                 // AND this watcher. Full silence: no fyi, no log line.
