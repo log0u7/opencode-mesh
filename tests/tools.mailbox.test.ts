@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { openMeshDb } from "../src/lib/db.js";
 import type { NodeIdentity } from "../src/lib/identity.js";
 import {
+  claimFlashWithContent,
   deliverMessage,
   inboxRows,
   joinPool,
@@ -677,5 +678,40 @@ describe("the asker's channel through the mesh_reply TOOL (0.34.3, the T7-replay
     expect(task?.result).toContain("waiting on input");
     const input = db.conn.get<{ input: string }>("SELECT input FROM tasks WHERE id = ?", [taskId]);
     expect(input?.input).toContain("the input: go");
+  });
+});
+
+describe("the mesh_inbox seen payload (0.34.8, the reviewer's claim 1)", () => {
+  it("a delivered row => 'subject (seen)' WITHOUT body; an unread row => the body present", async () => {
+    const { db, call } = setup();
+    registerMailbox(db, { name: "alice", session_id: "s1", now: Date.now() });
+    registerMailbox(db, { name: "bob", session_id: "s2", now: Date.now() });
+    // The delivered row (the flash-consumed) + the unread row.
+    deliverMessage(db, {
+      from: "n",
+      to_box: "alice",
+      subject: "shown in flash",
+      body: "the full body",
+      created_at: 1000,
+    });
+    const res = claimFlashWithContent(db, "alice", Date.now(), 10 * 60 * 1000, 600);
+    expect(res.claimed).toBe(1);
+    deliverMessage(db, {
+      from: "n",
+      to_box: "alice",
+      subject: "fresh unread",
+      body: "the fresh body",
+      created_at: 2000,
+    });
+    const out = JSON.parse(await call("mesh_inbox", { ack: false }, "s1")) as Array<{
+      subject: string;
+      body?: string;
+    }>;
+    expect(out).toHaveLength(2);
+    const seen = out.find((r) => r.subject.includes("(seen)"));
+    expect(seen?.subject).toBe("shown in flash (seen)");
+    expect(seen?.body).toBeUndefined(); // NO body repeat
+    const fresh = out.find((r) => r.subject === "fresh unread");
+    expect(fresh?.body).toBe("the fresh body"); // the body present
   });
 });

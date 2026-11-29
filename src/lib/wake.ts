@@ -231,8 +231,9 @@ export function escalateBox(
   if (box === escalateTo) return;
   if (escalated.has(box)) return;
   // The orchestrator mailbox resolves first: absent at escalation time =
-  // the skip is LOGGED and the flag stays unset (a late-registered orq
-  // learns of this starvation period on the next cycle boundary).
+  // the skip is LOGGED (the deliveries keep their escalated_at - the
+  // atomic claim already marked them; the alert for THIS starvation period
+  // is lost, the trade the PO accepted: 1 lost alert vs 23 duplicated).
   if (!mailboxByName(db, escalateTo)) {
     pluginWarn(
       storeLogDir(db.path),
@@ -315,6 +316,7 @@ export function startWakeLoop(options: WakeOptions): WakeHandle {
         if (stat === undefined || stat.unread === 0) {
           lastUnread.delete(box.name);
           escalated.delete(box.name);
+          revertingWarned.delete(box.name);
           // The DB flag re-arms too (0.34.8): a full drain = the starvation
           // period ended — the next starvation re-alerts.
           options.db.conn.run(

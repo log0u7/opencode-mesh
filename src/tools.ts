@@ -662,17 +662,32 @@ export function buildToolSpecs(mesh: MeshContext): ToolSpec[] {
         // and delivery_id is an internal key the agent never uses (the
         // reply correlation is reply_to; tasks correlate by task_id
         // server-side).
+        // The seen row (0.34.8): the content was SHOWN in a flash — one
+        // compact "(seen)" subject line, NO body repeat (the token economy:
+        // the agent already read the payload in the mesh-mail envelope).
         return JSON.stringify(
-          rows.map((r) => ({
-            id: r.id,
-            ...(r.box !== undefined && r.box !== null ? { box: r.box } : {}),
-            from: r.from,
-            from_box: r.from_box,
-            subject: r.subject,
-            body: r.body,
-            reply_to: r.reply_to,
-            created_at: r.created_at,
-          })),
+          rows.map((r) =>
+            r.seen
+              ? {
+                  id: r.id,
+                  ...(r.box !== undefined && r.box !== null ? { box: r.box } : {}),
+                  from: r.from,
+                  from_box: r.from_box,
+                  subject: `${r.subject} (seen)`,
+                  reply_to: r.reply_to,
+                  created_at: r.created_at,
+                }
+              : {
+                  id: r.id,
+                  ...(r.box !== undefined && r.box !== null ? { box: r.box } : {}),
+                  from: r.from,
+                  from_box: r.from_box,
+                  subject: r.subject,
+                  body: r.body,
+                  reply_to: r.reply_to,
+                  created_at: r.created_at,
+                },
+          ),
         );
       },
     },
