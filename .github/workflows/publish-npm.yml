@@ -84,7 +84,21 @@ jobs:
           VER="$(node -p "require('./package.json').version")"
           for round in 1 2 3; do
             echo "=== round $round: publish ==="
-            pnpm publish --access public --no-git-checks || true
+            set +e
+            pnpm publish --access public --no-git-checks 2>&1 | tee /tmp/publish.log
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              if grep -qE 'E401|E402|E403|E404|ENEEDAUTH|EOTP|OIDC|Unable to authenticate|not in this registry' /tmp/publish.log; then
+                echo "::error::the registry REFUSED the publish (exit $rc, auth/permission - see the npm output above). Not retried. A NEW package cannot be created by trusted publishing: the operator publishes the first version by hand, then configures the trusted publisher (allow publish)."
+                exit 1
+              fi
+              if grep -qE 'E409|cannot publish over' /tmp/publish.log; then
+                echo "version already registered: proving it serves"
+              else
+                echo "::warning::round $round: publish exited $rc (not an auth error): proving / retrying"
+              fi
+            fi
             OK=0
             for i in $(seq 1 12); do
               URL="$(npm view "$PKG@$VER" dist.tarball 2>/dev/null || true)"
