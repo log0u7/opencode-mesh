@@ -740,13 +740,26 @@ export type WakeBoxStat = {
  * id). A multi-recipient broadcast or a cross-host fanout without the flag is
  * quiet: channels are quiet by default, the sender flags the mention. Legacy
  * rows (pre-origin_id) count as direct, like every other gate. */
-/** The gate reads KIND and the delivery shape only (0.34.1): a notify to a
+/** An addressed notify wakes its single box: `all` and pool ids (`team:*`)
+ * are broadcasts, they only wake when the sender flags them. Lives here (the
+ * outbox imports it — the old serve.ts placement made an import cycle).
+ * The gate reads KIND and the delivery shape only (0.34.1): a notify to a
  * single box wakes, a fanout does not (unless the sender set wake explicitly),
  * an fyi never. The old origin_id test (direct = origin_id IS NULL OR = the
  * local id) died with the cross-host incident: a DM from another node carries
  * the SENDER's origin_id while the receiver regenerates a fresh local id, so
  * the rule read every cross-host DM as a fanout copy and the pool gate
  * skipped the box before the claim (the wake-dead class, seen live twice). */
+export function addressedNotifyWake(kind: string, to: string | null): boolean {
+  return (
+    kind === "notify" &&
+    typeof to === "string" &&
+    to.length > 0 &&
+    to !== "all" &&
+    !to.startsWith("team:")
+  );
+}
+
 export function wakeBoxStats(db: MeshDb): WakeBoxStat[] {
   return db.conn
     .all<{ box: string; unread: number; wakeable: number; subject: string }>(
