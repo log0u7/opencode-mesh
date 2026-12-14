@@ -85,3 +85,12 @@ server is touched before validation).
   (0.23.0): the child skips the server and mDNS (the host's server serves
   every session of the host) but KEEPS the mesh tools and self-enrolls from
   its prompt header at its first turn.
+## Local dev loop
+
+- The host config plugin pin = the local path (this repo): OpenCode loads THIS
+  `dist/`, never npm. `pnpm dev` = the full local loop in one command (biome,
+  both typechecks, vitest, build, smoke-dist) = a usable dist, zero push.
+- The reload = the session restart. The hot-reload watcher exists but is not
+  relied on (a cooldown can eat a touch).
+- The GitHub push = for the PR/merge only. The CI tests = the safety net, not
+  the dev path.
