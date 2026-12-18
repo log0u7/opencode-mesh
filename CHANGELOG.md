@@ -5,7 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.35.0] - 2026-12-18
+
+### Fixed
+
+- A distant worker dying before its first turn DMs its parent with the real
+  status and the log tail (the silent death made the spawner believe a dead
+  agent was running: the PRIO 0 incident 2026-12-18). The workers table
+  gains `parent_box` (v30) = the spawner's mailbox from the spawn request;
+  the process exit handler DMs it on a failed exit with the session still
+  null, the log tail = the cause. The local spawns stay silent.
+
+## [0.34.9] - 2026-11-29
 
 ### Fixed
 

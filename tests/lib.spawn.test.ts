@@ -95,15 +95,17 @@ let dir: string;
 function fakeSpawn(script: (proc: FakeProc) => void) {
   const argv: string[] = [];
   const env: Array<Record<string, string> | undefined> = [];
+  const cwd: Array<string | undefined> = [];
   const proc = new FakeProc();
-  const spawnFn = (a: string[], e?: Record<string, string>) => {
+  const spawnFn = (a: string[], e?: Record<string, string>, c?: string) => {
     argv.push(...a);
     env.push(e);
+    cwd.push(c);
     // Emit asynchronously so runWorker can attach listeners first.
     queueMicrotask(() => script(proc));
     return proc as unknown as SpawnedProcess;
   };
-  return { spawnFn, argv, env, proc };
+  return { spawnFn, argv, env, cwd, proc };
 }
 
 beforeEach(() => {
@@ -112,6 +114,49 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
+});
+
+describe("runWorker: the distant death DM (v30)", () => {
+  it("a distant worker dying before its first turn DMs the parent mailbox with the log tail", async () => {
+    const db = openMeshDb(":memory:");
+    const fake = fakeSpawn((proc) => {
+      proc.writeErr("boom: the config is broken");
+      proc.emitExit(1);
+    });
+    registerMailbox(db, { name: "parent-box", session_id: "ses_parent", now: Date.now() });
+    const worker = runWorker(db, dir, {
+      task: "t",
+      spawn_mode: "project",
+      enroll: { name: "child-agent", role: "worker", pools: [] },
+      spawned_by: "node-remote",
+      parent_box: "parent-box",
+      spawnFn: fake.spawnFn,
+    });
+    await new Promise((r) => setTimeout(r, 20)); // the exit handler + the DM
+    const current = getWorker(db, worker.id);
+    expect(current?.status).toBe("failed");
+    expect(current?.session_id).toBeNull();
+    const mail = db.conn.get<{ subject: string; body: string; to_box: string }>(
+      "SELECT m.subject, m.body, d.to_box FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.to_box = 'parent-box' ORDER BY d.created_at DESC LIMIT 1",
+    );
+    expect(mail?.subject).toContain("child-agent died");
+    expect(mail?.body).toContain("boom: the config is broken"); // the cause rides
+    expect(mail?.to_box).toBe("parent-box");
+  });
+  it("a local death (no parent_box) does not DM", async () => {
+    const db = openMeshDb(":memory:");
+    const fake = fakeSpawn((proc) => proc.emitExit(1));
+    const worker = runWorker(db, dir, {
+      task: "t",
+      spawn_mode: "session",
+      spawnFn: fake.spawnFn,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const mail = db.conn.get<{ to_box: string }>(
+      "SELECT d.to_box FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.to_box IS NOT NULL AND m.subject LIKE '%died%'",
+    );
+    expect(mail).toBeNull(); // no delivery row: the local death is silent
+  });
 });
 
 describe("runWorker argv", () => {
@@ -127,8 +172,8 @@ describe("runWorker argv", () => {
     });
 
     expect(fake.argv[0]).toBe("opencode");
-    expect(fake.argv.slice(1, 4)).toEqual(["run", "--dir", "/data/wt/task"]);
-    expect(fake.argv).toContain("--format");
+    expect(fake.argv.slice(1, 3)).toEqual(["run", "--format"]);
+    expect(fake.cwd.at(-1)).toBe("/data/wt/task"); // the directory rides the process cwd
     expect(fake.argv).toContain("json");
     expect(fake.argv).toContain("--auto");
     // Workers must execute, never plan: --agent build is the default.
@@ -139,7 +184,7 @@ describe("runWorker argv", () => {
     db.close();
   });
 
-  it("session mode: omits --dir so the child keeps the host's natural context", async () => {
+  it("session mode: no cwd override so the child keeps the host's natural context", async () => {
     const db = openMeshDb(":memory:");
     const fake = fakeSpawn((proc) => proc.emitExit(0));
 
@@ -150,7 +195,7 @@ describe("runWorker argv", () => {
     });
 
     // No cwd override: the child runs where the host's opencode context puts it.
-    expect(fake.argv).not.toContain("--dir");
+    expect(fake.cwd.at(-1)).toBeUndefined();
     expect(fake.argv.slice(1, 3)).toEqual(["run", "--format"]);
     // The row records the mode; the NOT NULL registry columns carry an empty
     // label because no worktree exists.
@@ -160,7 +205,7 @@ describe("runWorker argv", () => {
     db.close();
   });
 
-  it("project mode: passes the directory as --dir and records the mode", async () => {
+  it("project mode: the directory rides the process cwd (no --dir flag exists)", async () => {
     const db = openMeshDb(":memory:");
     const fake = fakeSpawn((proc) => proc.emitExit(0));
 
@@ -171,7 +216,8 @@ describe("runWorker argv", () => {
       spawnFn: fake.spawnFn,
     });
 
-    expect(fake.argv.slice(1, 5)).toEqual(["run", "--dir", "/srv/my-project", "--format"]);
+    expect(fake.argv).not.toContain("--dir"); // the flag never existed
+    expect(fake.cwd.at(-1)).toBe("/srv/my-project");
     expect(worker.spawn_mode).toBe("project");
     expect(worker.worktree_path).toBe("/srv/my-project");
     db.close();
