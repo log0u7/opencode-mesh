@@ -360,6 +360,7 @@ export async function runDistantSpawn(
       });
       directory = info.directory;
       const worker = runWorker(deps.db, deps.dataDir, {
+        ...(body.from_box !== undefined ? { parent_box: body.from_box } : {}),
         task: body.spec.task,
         worktree_path: info.directory,
         branch: info.branch ?? info.name ?? basename(info.directory),
@@ -423,6 +424,7 @@ export async function runDistantSpawn(
       };
     }
     const worker = runWorker(deps.db, deps.dataDir, {
+      ...(body.from_box !== undefined ? { parent_box: body.from_box } : {}),
       task: body.spec.task,
       worktree_path: directory,
       spawn_mode: "project",
@@ -440,6 +442,7 @@ export async function runDistantSpawn(
   }
   // Session mode (default): the child keeps the peer's natural cwd.
   const worker = runWorker(deps.db, deps.dataDir, {
+    ...(body.from_box !== undefined ? { parent_box: body.from_box } : {}),
     task: body.spec.task,
     spawn_mode: "session",
     enroll,

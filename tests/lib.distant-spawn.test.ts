@@ -38,10 +38,10 @@ afterEach(() => {
 
 // A spawn that never exits: the worker row stays 'running' so the quota can
 // count it. The argv/env are recorded for the enrolled-child assertions —
-// including WHERE the child runs (--dir present or not).
+// including WHERE the child runs (the --cwd: marker = the process cwd).
 function fakeSpawnFn(record?: string[][]): SpawnFn {
-  return (argv: string[]): SpawnedProcess => {
-    record?.push(argv);
+  return (argv: string[], _env?: Record<string, string>, cwd?: string): SpawnedProcess => {
+    record?.push(cwd !== undefined ? [...argv, "--cwd:" + cwd] : argv);
     return {
       pid: 4242,
       stdout: { on: () => {} },
@@ -1065,8 +1065,8 @@ describe("distant spawn modes (0.25.0)", () => {
     const workers = listWorkers(b.db);
     expect(workers[0]?.spawn_mode).toBe("project");
     expect(workers[0]?.worktree_path).toBe(peerDir);
-    expect(b.spawnCalls[0]).toContain("--dir");
-    expect(b.spawnCalls[0]).toContain(peerDir);
+    expect(b.spawnCalls[0]).not.toContain("--dir"); // the flag never existed
+    expect(b.spawnCalls[0]).toContain(`--cwd:${peerDir}`); // the directory rides the process cwd
     // The 0.24.8 retarget belongs to the WORKTREE path only: project mode
     // never touches the worktree domain, even with a parent projectID.
     expect(retarget.calls).toHaveLength(0);
@@ -1108,8 +1108,8 @@ describe("distant spawn modes (0.25.0)", () => {
     const workers = listWorkers(b.db);
     expect(workers[0]?.spawn_mode).toBe("worktree");
     expect(workers[0]?.worktree_path).toBe("/tmp/wt-parser");
-    expect(b.spawnCalls[0]).toContain("--dir");
-    expect(b.spawnCalls[0]).toContain("/tmp/wt-parser");
+    expect(b.spawnCalls[0]).not.toContain("--dir");
+    expect(b.spawnCalls[0]).toContain("--cwd:/tmp/wt-parser");
     a.server.server.close();
     b.server.server.close();
   });
@@ -1214,8 +1214,8 @@ describe("local spawn modes (0.25.0)", () => {
     const workers = listWorkers(a.db);
     expect(workers[0]?.spawn_mode).toBe("project");
     expect(workers[0]?.worktree_path).toBe(projectDir);
-    expect(calls[0]).toContain("--dir");
-    expect(calls[0]).toContain(projectDir);
+    expect(calls[0]).not.toContain("--dir");
+    expect(calls[0]).toContain(`--cwd:${projectDir}`);
     a.server.server.close();
   });
 
@@ -1245,7 +1245,7 @@ describe("local spawn modes (0.25.0)", () => {
     const workers = listWorkers(a.db);
     expect(workers[0]?.spawn_mode).toBe("worktree");
     expect(workers[0]?.worktree_path).toBe("/tmp/wt-parser");
-    expect(calls[0]).toContain("/tmp/wt-parser");
+    expect(calls[0]).toContain("--cwd:/tmp/wt-parser");
     a.server.server.close();
   });
 

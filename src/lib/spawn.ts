@@ -10,9 +10,11 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import type { MeshDb } from "./db.js";
+import { deliverMessage } from "./mail.js";
 import {
   getWorker,
   insertWorker,
@@ -36,7 +38,11 @@ export type SpawnedProcess = {
   kill(signal?: string): void;
 };
 
-export type SpawnFn = (argv: string[], env?: Record<string, string>) => SpawnedProcess;
+export type SpawnFn = (
+  argv: string[],
+  env?: Record<string, string>,
+  cwd?: string,
+) => SpawnedProcess;
 export type KillFn = (id: string, signal: string) => void;
 
 // A child must not boot its own mesh node: a pool of N workers would otherwise
@@ -84,7 +90,11 @@ export function enrollHeader(enroll: EnrollIdentity): string {
 
 // Real adapter used by the plugin: node child_process wrapped to the minimal
 // SpawnedProcess surface (works under Bun's node compat at runtime).
-export function nodeSpawn(argv: string[], env?: Record<string, string>): SpawnedProcess {
+export function nodeSpawn(
+  argv: string[],
+  env?: Record<string, string>,
+  cwd?: string,
+): SpawnedProcess {
   // Detached on POSIX: the worker becomes a process group leader, so a stop
   // takes down its own children too instead of orphaning them.
   const detached = process.platform !== "win32";
@@ -92,6 +102,7 @@ export function nodeSpawn(argv: string[], env?: Record<string, string>): Spawned
     stdio: ["ignore", "pipe", "pipe"],
     ...(detached ? { detached: true } : {}),
     ...(env !== undefined ? { env: { ...process.env, ...env } } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
   });
   const pid = child.pid ?? -1;
   return {
@@ -149,6 +160,10 @@ export type RunWorkerInput = {
   /** Distant spawn (0.24.0): the requesting peer's node id, stamped on the
    * registry row for the per-peer quota. Absent = local spawn. */
   spawned_by?: string;
+  /** Distant spawn (v30): the requesting peer's MAILBOX. A distant worker
+   * that dies before its first turn DMs this mailbox with the real status
+   * (the silent-death incident 2026-12-18). Absent = local spawn. */
+  parent_box?: string;
   spawnFn: SpawnFn;
 };
 
@@ -178,11 +193,18 @@ export function runWorker(db: MeshDb, dataDir: string, input: RunWorkerInput): W
     pid: null,
     ...(input.enroll !== undefined ? { mailbox: input.enroll.name } : {}),
     ...(input.spawned_by !== undefined ? { spawned_by: input.spawned_by } : {}),
+    ...(input.parent_box !== undefined ? { parent_box: input.parent_box } : {}),
   });
 
   let proc: SpawnedProcess;
   try {
-    proc = input.spawnFn(buildArgv(input), input.enroll ? CHILD_ENV_ENROLLED : CHILD_ENV);
+    proc = input.spawnFn(
+      buildArgv(input),
+      input.enroll ? CHILD_ENV_ENROLLED : CHILD_ENV,
+      // The project/worktree directory rides the process cwd: `opencode run`
+      // has no --dir flag (the ricinus repro 2026-12-18).
+      input.worktree_path,
+    );
   } catch {
     finalize(db, worker.id, "failed", null);
     return { ...worker, status: "failed", finished_at: Date.now() };
@@ -250,6 +272,36 @@ export function runWorker(db: MeshDb, dataDir: string, input: RunWorkerInput): W
       return;
     }
     setWorkerStatus(db, worker.id, code === 0 ? "completed" : "failed", { exit_code: code });
+    // A distant worker that dies before its first turn must tell its parent:
+    // the silent death made the spawner believe a dead agent was running
+    // (the PRIO 0 incident 2026-12-18). The log tail carries the cause.
+    if (
+      code !== 0 &&
+      current.mailbox !== null &&
+      current.parent_box !== null &&
+      current.session_id === null
+    ) {
+      let tail = "";
+      try {
+        const raw = readFileSync(logPath(dataDir, worker.id), "utf8");
+        tail = raw.length > 800 ? raw.slice(-800) : raw;
+      } catch {
+        tail = "(no worker log)";
+      }
+      try {
+        deliverMessage(db, {
+          from: current.mailbox,
+          to_box: current.parent_box,
+          subject: `worker ${current.mailbox} died on this host (exit ${code})`,
+          body:
+            `The distant worker died before its first turn (exit ${code}, ` +
+            `${Date.now() - current.started_at}ms after spawn). Log tail:\n${tail}`,
+          kind: "notify",
+        });
+      } catch {
+        // The DM is best effort: the worker row already carries the failure.
+      }
+    }
   });
 
   // A pid <= 0 means the child never spawned (a real ENOENT reports pid -1
@@ -355,12 +407,11 @@ function openCodeArgv0(): string {
 }
 
 function buildArgv(input: RunWorkerInput): string[] {
-  // Session mode (0.25.0): no --dir, the child keeps the host's natural
-  // context (the serve peer's cwd). Project/worktree modes pass --dir.
+  // The directory NEVER rides argv: `opencode run` has no --dir flag (the
+  // ricinus repro 2026-12-18 - exit 1 in 68ms, the usage screen). The
+  // project/worktree directory rides the process cwd (the spawnFn's third
+  // argument); session mode keeps the host's natural context.
   const argv = [openCodeArgv0(), "run"];
-  if (input.worktree_path !== undefined) {
-    argv.push("--dir", input.worktree_path);
-  }
   argv.push("--format", "json");
   if (input.model !== undefined) {
     argv.push("--model", input.model);

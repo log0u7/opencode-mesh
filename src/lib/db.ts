@@ -19,7 +19,7 @@ export type MeshDb = {
 // bump: every database already at 26 skipped the whole migrate block at
 // boot, the column never landed, and mesh_reply's input_required pause died
 // on "no such column" — the T7-replay blocker, live on ricinus).
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 30;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS peers (
@@ -364,6 +364,13 @@ function migrate(conn: SqliteConn): void {
   // NEVER touch a directory the mesh did not create.
   if (!workerColumns.includes("spawn_mode")) {
     conn.exec("ALTER TABLE workers ADD COLUMN spawn_mode TEXT NOT NULL DEFAULT 'worktree'");
+  }
+  // v30: workers.parent_box — the spawner's MAILBOX (not just the node id):
+  // a distant worker that dies before its first turn must DM its parent with
+  // the real status (the silent-death incident 2026-12-18: the spawner
+  // believed a dead worker was running for 15 minutes).
+  if (!workerColumns.includes("parent_box")) {
+    conn.exec("ALTER TABLE workers ADD COLUMN parent_box TEXT");
   }
   conn.exec(INDEXES_V3);
   conn.exec("CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_id);");

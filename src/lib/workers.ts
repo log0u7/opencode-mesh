@@ -28,6 +28,10 @@ export type Worker = {
   /** Set for a DISTANT spawn (0.24.0): the node id of the paired peer that
    * requested it (per-peer quota). NULL for a local spawn. */
   spawned_by: string | null;
+  /** The spawner's MAILBOX (v30): a distant worker that dies before its
+   * first turn DMs this mailbox with the real status. NULL for a local
+   * spawn. */
+  parent_box: string | null;
   /** Which spawn mode the child runs in (0.25.0). Legacy rows (0.24.x and
    * before) are all worktree spawns: the column defaults to "worktree". */
   spawn_mode: SpawnMode;
@@ -47,6 +51,7 @@ export function insertWorker(
     pid: number | null;
     mailbox?: string | null;
     spawned_by?: string | null;
+    parent_box?: string | null;
     spawn_mode?: SpawnMode;
   },
 ): Worker {
@@ -55,8 +60,8 @@ export function insertWorker(
   const spawnMode = input.spawn_mode ?? "worktree";
 
   db.conn.run(
-    `INSERT INTO workers (id, task, worktree_path, branch, pid, session_id, status, exit_code, started_at, finished_at, mailbox, spawned_by, spawn_mode)
-     VALUES (?, ?, ?, ?, ?, NULL, 'running', NULL, ?, NULL, ?, ?, ?)`,
+    `INSERT INTO workers (id, task, worktree_path, branch, pid, session_id, status, exit_code, started_at, finished_at, mailbox, spawned_by, parent_box, spawn_mode)
+     VALUES (?, ?, ?, ?, ?, NULL, 'running', NULL, ?, NULL, ?, ?, ?, ?)`,
     [
       id,
       input.task,
@@ -66,6 +71,7 @@ export function insertWorker(
       now,
       input.mailbox ?? null,
       input.spawned_by ?? null,
+      input.parent_box ?? null,
       spawnMode,
     ],
   );
@@ -83,6 +89,7 @@ export function insertWorker(
     finished_at: null,
     mailbox: input.mailbox ?? null,
     spawned_by: input.spawned_by ?? null,
+    parent_box: input.parent_box ?? null,
     spawn_mode: spawnMode,
   };
 }
@@ -235,6 +242,7 @@ function rowToWorker(row: WorkerRow): Worker {
     finished_at: row.finished_at,
     mailbox: row.mailbox,
     spawned_by: row.spawned_by,
+    parent_box: row.parent_box ?? null,
     spawn_mode: spawnModeFromRow(row.spawn_mode),
   };
 }
