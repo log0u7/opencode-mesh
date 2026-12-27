@@ -55,7 +55,10 @@ describe("the task avis link (0.33.4-1): the flash consumes, the reminder dies",
     expect(claim.claimed).toBe(1);
     expect(claim.content).not.toBeNull();
     expect(claim.content).toContain("completed");
-    expect(claim.content).toContain("full: mesh_tasks");
+    // The cut is announced with its size and the exact read-back call.
+    expect(claim.content).toContain(
+      `truncated, 2000 chars - read with mesh_tasks(id=${task.id.slice(0, 8)})`,
+    );
     // The state and the first 400 chars of the result ride.
     expect(claim.content!.length).toBeLessThan(600);
 

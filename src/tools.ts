@@ -30,6 +30,7 @@ import {
   unreadMessages,
   askTask,
   getTask,
+  findTask,
   listTasks,
   markTaskDeliveriesRead,
   replyTask,
@@ -806,12 +807,27 @@ export function buildToolSpecs(mesh: MeshContext): ToolSpec[] {
     },
     {
       name: "mesh_tasks",
-      description: "List your tasks (asked or received), newest first. Read-only, never blocks.",
-      fields: [str("group", "Filter by group id", false)],
+      description:
+        "List your tasks (asked or received), newest first; with id = ONE task with its FULL question and result. Read-only, never blocks.",
+      fields: [
+        str("group", "Filter by group id", false),
+        str("id", "Task id or 8-char prefix: the full detail view", false),
+      ],
       execute: async (args, context) => {
         const sid = sessionID(context);
         const sessionBoxes = mailboxesBySession(db, sid).map((b) => b.name);
         touchMailbox(db, sid, Date.now());
+        if (typeof args.id === "string" && args.id.length > 0) {
+          const t = findTask(db, sessionBoxes, args.id);
+          if (t === null)
+            return `no task ${args.id} visible to your boxes (unknown, ambiguous prefix, or not yours)`;
+          markTaskDeliveriesRead(db, sessionBoxes, [t]);
+          return [
+            `task ${t.id} ${t.state} ${t.from_box ?? "?"}->${t.to_box}${t.group_id ? ` group ${t.group_id}` : ""}`,
+            `question:\n${t.question}`,
+            `result:\n${t.result ?? "-"}`,
+          ].join("\n");
+        }
         const rows = listTasks(
           db,
           sessionBoxes,

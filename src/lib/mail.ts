@@ -1050,6 +1050,9 @@ export function releaseFlash(db: MeshDb, box: string, at: number): void {
  * flash path: mesh_inbox carries the bodies at the next turn). Atomic: the
  * read, the budget check and the claim+consume happen in one transaction. */
 export const FATIGUE_MAX_FLASHES = 4;
+/** The task avis inlines this many result chars; a longer result names its
+ * read-back call (mesh_tasks(id=...)): the tasks table keeps it whole. */
+export const TASK_AVIS_CHARS = 400;
 /** The reclaim-window ceiling (moved from wake.ts, the 0.33.4: the claim
  * owns the per-row window). A never-drained delivery reminds at base,
  * 2x, 4x, 8x — never past this ceiling. */
@@ -1107,8 +1110,12 @@ export function claimFlashWithContent(
         return `[${r.id.slice(0, 8)}] ${r.from_box ?? "?"}: ${r.subject} — ${r.body}`;
       }
       const state = r.task_state ?? "unknown";
-      const result = (r.task_result ?? r.body).slice(0, 400);
-      return `[${r.id.slice(0, 8)}] ${r.from_box ?? "?"}: ${r.subject} — ${state}; ${result} (full: mesh_tasks)`;
+      const full = r.task_result ?? r.body;
+      const tail =
+        full.length > TASK_AVIS_CHARS
+          ? ` (truncated, ${full.length} chars - read with mesh_tasks(id=${r.task_id.slice(0, 8)}))`
+          : "";
+      return `[${r.id.slice(0, 8)}] ${r.from_box ?? "?"}: ${r.subject} — ${state}; ${full.slice(0, TASK_AVIS_CHARS)}${tail}`;
     });
     const content = lines.join("\n");
     const fits = content.length <= maxChars;
@@ -1501,6 +1508,18 @@ export function sweepTasks(db: MeshDb, now: number): number {
 
 /** mesh_tasks: the compact listing (no blocking). group filters; the caller's
  * boxes see the tasks they asked OR are asked. */
+/** ONE task by id or id prefix (>= 4 chars), only when one of `boxes` asked
+ * or answered it; an ambiguous prefix or a foreign task = null. */
+export function findTask(db: MeshDb, boxes: string[], idPrefix: string): TaskRow | null {
+  if (boxes.length === 0 || !/^[0-9a-f-]{4,36}$/i.test(idPrefix)) return null;
+  const placeholders = boxes.map(() => "?").join(",");
+  const rows = db.conn.all<Record<string, unknown>>(
+    `SELECT * FROM tasks WHERE id LIKE ? AND (from_box IN (${placeholders}) OR to_box IN (${placeholders})) LIMIT 2`,
+    [`${idPrefix.toLowerCase()}%`, ...boxes, ...boxes],
+  );
+  return rows.length === 1 ? rowToTask(rows[0] as Record<string, unknown>) : null;
+}
+
 export function listTasks(db: MeshDb, boxes: string[], groupId?: string): TaskRow[] {
   if (boxes.length === 0) return [];
   const placeholders = boxes.map(() => "?").join(",");

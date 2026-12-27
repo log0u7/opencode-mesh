@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A task result longer than 400 chars could not be read back: the wake avis
+  inlined 400 chars and pointed at `mesh_tasks`, whose list view shows 120.
+  `mesh_tasks(id=<prefix>)` now returns one task with its full question and
+  result (scoped to the caller's boxes), and the avis says
+  `truncated, N chars - read with mesh_tasks(id=...)`. Storage was never cut.
+
 ## [0.35.0] - 2026-12-18
 
 ### Fixed
