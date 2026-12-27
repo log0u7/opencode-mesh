@@ -596,6 +596,23 @@ describe("P2 (refonte): the ask/reply tools — the federated ask queues, the cr
     expect(board).toContain("state=live");
     db.close();
   });
+
+  it("mesh_tasks(id) returns ONE task with the full question and result (the 400-char cut report)", async () => {
+    const { db, call } = setup();
+    await call("mesh_register", { name: "alice" }, "s1");
+    await call("mesh_register", { name: "bob" }, "s2");
+    const out = await call("mesh_ask", { to: "bob", body: "q?" }, "s1");
+    const id = (JSON.parse(out) as { task_id: string }).task_id;
+    const long = `${"a".repeat(3000)}END`;
+    await call("mesh_reply", { task_id: id, result: long, state: "completed" }, "s2");
+    const detail = String(await call("mesh_tasks", { id: id.slice(0, 8) }, "s1"));
+    expect(detail).toContain(long);
+    expect(detail).toContain("completed");
+    // A task the caller is not party to stays invisible.
+    await call("mesh_register", { name: "eve" }, "s3");
+    expect(String(await call("mesh_tasks", { id: id.slice(0, 8) }, "s3"))).toContain("no task");
+    db.close();
+  });
 });
 
 describe("B4 (refonte2): the tools NEVER block on the outbox sweeps", () => {
